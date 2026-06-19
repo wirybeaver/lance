@@ -177,6 +177,33 @@ impl Schema {
         Ok(schema)
     }
 
+    /// Infer the schema for a writer that consumes offset-list arrays directly.
+    /// Dataset writers can use [`Schema::try_from`] because they normalize view arrays.
+    ///
+    /// ```
+    /// # use arrow_schema::{DataType, Field, Schema as ArrowSchema};
+    /// # use lance_core::datatypes::Schema;
+    /// let list = DataType::new_list(DataType::Int32, true);
+    /// let input = ArrowSchema::new(vec![Field::new("items", list, true)]);
+    /// let schema = Schema::from_arrow_with_offset_lists(&input)?;
+    /// # Ok::<(), lance_core::Error>(())
+    /// ```
+    pub fn from_arrow_with_offset_lists(schema: &ArrowSchema) -> Result<Self> {
+        if let Some(field) = schema.flattened_fields().into_iter().find(|f| {
+            matches!(
+                f.data_type(),
+                DataType::ListView(_) | DataType::LargeListView(_)
+            )
+        }) {
+            return Err(Error::invalid_input(format!(
+                "Field '{}' has type {}; this writer requires offset lists",
+                field.name(),
+                field.data_type()
+            )));
+        }
+        Self::try_from(schema)
+    }
+
     /// The unenforced primary key fields in the schema, ordered by position.
     ///
     /// Fields with explicit positions (1, 2, 3, ...) are ordered by their position value.

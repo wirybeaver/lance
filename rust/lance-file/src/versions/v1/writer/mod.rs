@@ -186,7 +186,7 @@ impl<M: ManifestProvider + Send + Sync> FileWriter<M> {
         for batch in batches {
             // Compare, ignore metadata and dictionary
             //   dictionary should have been checked earlier and could be an expensive check
-            let schema = Schema::try_from(batch.schema().as_ref())?;
+            let schema = Schema::from_arrow_with_offset_lists(batch.schema_ref())?;
             schema.check_compatible(
                 &self.schema,
                 &SchemaCompareOptions {
@@ -722,6 +722,26 @@ mod tests {
     use arrow_select::concat::concat_batches;
 
     use crate::versions::v1::reader::FileReader;
+
+    #[tokio::test]
+    async fn rejects_mixed_list_layouts_before_encoding() {
+        let item = Arc::new(ArrowField::new_list_field(DataType::Int32, true));
+        let list = ListArray::new_null(item.clone(), 1);
+        let view = arrow_cast::cast(&list, &DataType::ListView(item)).unwrap();
+        let base = RecordBatch::try_from_iter([("items", Arc::new(list) as ArrayRef)]).unwrap();
+        let views = RecordBatch::try_from_iter([("items", view)]).unwrap();
+        let schema = Schema::try_from(base.schema_ref().as_ref()).unwrap();
+        let mut writer = FileWriter::<NotSelfDescribing>::try_new(
+            &ObjectStore::memory(),
+            &Path::from("lists"),
+            schema,
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(writer.write(&[base, views]).await,
+            Err(Error::InvalidInput { source, .. }) if source.to_string().contains("items") && source.to_string().contains("offset lists")));
+    }
 
     #[tokio::test]
     async fn test_write_file() {

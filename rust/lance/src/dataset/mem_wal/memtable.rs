@@ -278,7 +278,7 @@ impl MemTable {
             .as_ref()
             .map(|target| batch_capacity.max(target.batch_capacity))
             .unwrap_or(batch_capacity);
-        let lance_schema = Schema::try_from(schema.as_ref())?;
+        let lance_schema = Schema::from_arrow_with_offset_lists(&schema)?;
         let scan_schema = Arc::new(prepared_to_descriptor_blob_schema(schema.as_ref())?);
         let dictionary_budget = DictionaryValueBudget::try_new(&schema)?;
 

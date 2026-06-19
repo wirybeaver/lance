@@ -142,17 +142,24 @@ fn target_field(
             }
             DataType::Struct(children.into())
         }
-        (DataType::List(input_item), DataType::List(table_item)) => DataType::List(Arc::new(
-            target_field(input_item, table_item, convert_dictionaries, encode_json)?,
-        )),
-        (DataType::LargeList(input_item), DataType::LargeList(table_item)) => {
-            DataType::LargeList(Arc::new(target_field(
-                input_item,
-                table_item,
-                convert_dictionaries,
-                encode_json,
-            )?))
-        }
+        (
+            DataType::List(input_item) | DataType::ListView(input_item),
+            DataType::List(table_item),
+        ) => DataType::List(Arc::new(target_field(
+            input_item,
+            table_item,
+            convert_dictionaries,
+            encode_json,
+        )?)),
+        (
+            DataType::LargeList(input_item) | DataType::LargeListView(input_item),
+            DataType::LargeList(table_item),
+        ) => DataType::LargeList(Arc::new(target_field(
+            input_item,
+            table_item,
+            convert_dictionaries,
+            encode_json,
+        )?)),
         (
             DataType::FixedSizeList(input_item, input_size),
             DataType::FixedSizeList(table_item, table_size),
@@ -355,6 +362,18 @@ fn convert_list<O: OffsetSizeTrait>(
     item: &FieldRef,
     item_path: &str,
 ) -> Result<ArrayRef> {
+    // Gather only referenced items before checking the table's value representation.
+    let compacted;
+    let array = match array.data_type() {
+        DataType::ListView(child) | DataType::LargeListView(child) => {
+            compacted = arrow_cast::cast(
+                array,
+                &GenericListArray::<O>::DATA_TYPE_CONSTRUCTOR(child.clone()),
+            )?;
+            &compacted
+        }
+        _ => array,
+    };
     let array = array.as_list::<O>();
     let values = convert_array(array.values(), item, item_path)?;
     Ok(Arc::new(GenericListArray::<O>::try_new(

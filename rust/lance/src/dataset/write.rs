@@ -480,8 +480,8 @@ mod tests {
 
     use arrow_array::cast::AsArray;
     use arrow_array::{
-        Int32Array, LargeBinaryArray, RecordBatchIterator, RecordBatchReader, StringArray,
-        StringViewArray, StructArray, UInt64Array,
+        Int32Array, LargeBinaryArray, ListArray, ListViewArray, RecordBatchIterator,
+        RecordBatchReader, StringArray, StringViewArray, StructArray, UInt64Array,
     };
     use arrow_schema::{DataType, Field as ArrowField, Fields, Schema as ArrowSchema};
     use datafusion::{error::DataFusionError, physical_plan::stream::RecordBatchStreamAdapter};
@@ -935,6 +935,52 @@ mod tests {
             "{err}"
         );
         assert!(Dataset::open(clone_uri).await.is_err());
+    }
+
+    #[rstest]
+    #[case::current(LanceFileVersion::Stable)]
+    #[case::legacy_dictionary(LanceFileVersion::Legacy)]
+    #[tokio::test]
+    async fn list_view_write_and_append(#[case] version: LanceFileVersion) {
+        let dictionary = |keys: Vec<i8>| -> ArrayRef {
+            Arc::new(
+                arrow_array::DictionaryArray::<arrow_array::types::Int8Type>::new(
+                    keys.into(),
+                    Arc::new(StringArray::from(vec!["red", "blue"])),
+                ),
+            )
+        };
+        let values = dictionary(vec![0, 1]);
+        let item = Arc::new(ArrowField::new_list_field(values.data_type().clone(), true));
+        let input = || {
+            let lists = ListViewArray::new(
+                item.clone(),
+                vec![1, 0].into(),
+                vec![1, 2].into(),
+                values.clone(),
+                None,
+            );
+            let batch =
+                RecordBatch::try_from_iter([("items", Arc::new(lists) as ArrayRef)]).unwrap();
+            let schema = batch.schema();
+            RecordBatchIterator::new([Ok(batch)], schema)
+        };
+        let mut dataset = Dataset::write(
+            input(),
+            "memory://",
+            Some(WriteParams::with_storage_version(version)),
+        )
+        .await
+        .unwrap();
+        dataset.append(input(), None).await.unwrap();
+        let output = dataset.scan().try_into_batch().await.unwrap();
+        let expected = ListArray::new(
+            item,
+            arrow_buffer::OffsetBuffer::from_lengths([1, 2, 1, 2]),
+            dictionary(vec![1, 0, 1, 1, 0, 1]),
+            None,
+        );
+        assert_eq!(output["items"].as_list::<i32>(), &expected);
     }
 
     #[tokio::test]

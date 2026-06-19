@@ -212,14 +212,6 @@ where
                     if batch_chunk.is_empty() {
                         continue;
                     }
-                    // Seed observers must see the values the data file stores, so
-                    // convert before handing the batches to both. The data file
-                    // writer then finds nothing left to convert.
-                    let batch_chunk = batch_chunk
-                        .into_iter()
-                        .map(|batch| SchemaAdapter::new(batch.schema()).to_physical_batch(batch))
-                        .collect::<Result<Vec<_>>>()?;
-
                     if writer.is_none() {
                         let (new_writer, new_fragment) = writer_generator.new_writer().await?;
                         params.progress.begin(&new_fragment).await?;
@@ -797,6 +789,7 @@ async fn write_fragments_direct_with_v1_buffer_accounting(
     v1_buffer_accounting: Option<crate::optimize::budget::V1ChunkedBufferAccounting>,
 ) -> Result<Vec<Fragment>> {
     validate_row_limits(version, &params)?;
+    let adapter = SchemaAdapter::new(data.schema());
     let buffered_reader = if let Some(file_row_counts) = file_row_counts.as_ref() {
         if let Some(rows) = file_row_counts.iter().find(|rows| **rows == 0) {
             return Err(Error::invalid_input(format!(
@@ -854,6 +847,19 @@ async fn write_fragments_direct_with_v1_buffer_accounting(
                 .map_ok(|batch| vec![batch])
                 .boxed(),
         }
+    };
+    // Gather views after chunking, before dictionary admission and seed collection.
+    let buffered_reader = if adapter.requires_physical_conversion() {
+        buffered_reader
+            .map(move |chunk| {
+                chunk?
+                    .into_iter()
+                    .map(|batch| adapter.to_physical_batch(batch))
+                    .collect()
+            })
+            .boxed()
+    } else {
+        buffered_reader
     };
     let external_base_resolver = match version {
         ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3 => {

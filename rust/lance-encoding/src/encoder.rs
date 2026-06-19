@@ -436,7 +436,7 @@ pub async fn encode_batch(
     }
 
     let mut data_buffer = BytesMut::new();
-    let lance_schema = Schema::try_from(batch.schema().as_ref())?;
+    let lance_schema = Schema::from_arrow_with_offset_lists(batch.schema_ref())?;
     let options = EncodingOptions {
         keep_original_array: true,
         ..*options

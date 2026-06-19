@@ -527,8 +527,7 @@ impl Field {
     }
 
     pub fn set_dictionary(&mut self, arr: &ArrayRef) {
-        let data_type = self.data_type();
-        match data_type {
+        match arr.data_type() {
             DataType::Dictionary(key_type, _) => match key_type.as_ref() {
                 DataType::Int8 => {
                     self.set_dictionary_values(arr.as_dictionary::<Int8Type>().values())
@@ -569,13 +568,15 @@ impl Field {
                     lance_field.set_dictionary(struct_arr.column(i));
                 }
             }
-            DataType::List(_) => {
-                let list_arr = arr.as_list::<i32>();
-                self.children[0].set_dictionary(list_arr.values());
-            }
+            DataType::List(_) => self.children[0].set_dictionary(arr.as_list::<i32>().values()),
             DataType::LargeList(_) => {
-                let list_arr = arr.as_list::<i64>();
-                self.children[0].set_dictionary(list_arr.values());
+                self.children[0].set_dictionary(arr.as_list::<i64>().values())
+            }
+            DataType::ListView(_) => {
+                self.children[0].set_dictionary(arr.as_list_view::<i32>().values())
+            }
+            DataType::LargeListView(_) => {
+                self.children[0].set_dictionary(arr.as_list_view::<i64>().values())
             }
             _ => {
                 // Field types that don't support dictionaries
@@ -1397,8 +1398,10 @@ impl TryFrom<&ArrowField> for Field {
                 .iter()
                 .map(|f| Self::try_from(f.as_ref()))
                 .collect::<Result<_>>()?,
-            DataType::List(item) => vec![Self::try_from(item.as_ref())?],
-            DataType::LargeList(item) => vec![Self::try_from(item.as_ref())?],
+            DataType::List(item)
+            | DataType::ListView(item)
+            | DataType::LargeList(item)
+            | DataType::LargeListView(item) => vec![Self::try_from(item.as_ref())?],
             DataType::FixedSizeList(item, _) if matches!(item.data_type(), DataType::Struct(_)) => {
                 vec![Self::try_from(item.as_ref())?]
             }
@@ -1479,9 +1482,11 @@ impl TryFrom<&ArrowField> for Field {
                 dt if dt.is_binary_like() => Some(Encoding::VarBinary),
                 DataType::Dictionary(_, _) => Some(Encoding::Dictionary),
                 // Use plain encoder to store the offsets of list and map.
-                DataType::List(_) | DataType::LargeList(_) | DataType::Map(_, _) => {
-                    Some(Encoding::Plain)
-                }
+                DataType::List(_)
+                | DataType::LargeList(_)
+                | DataType::ListView(_)
+                | DataType::LargeListView(_)
+                | DataType::Map(_, _) => Some(Encoding::Plain),
                 _ => None,
             },
             metadata,

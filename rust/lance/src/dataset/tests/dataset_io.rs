@@ -6545,8 +6545,14 @@ async fn test_append_converts_string_and_binary_representations(
 }
 
 /// Struct members and list items convert like top-level columns.
+#[rstest]
+#[case::offset(DataType::BinaryView, false)]
+#[case::view(DataType::LargeBinary, true)]
 #[tokio::test]
-async fn test_append_converts_nested_string_and_binary_representations() {
+async fn test_append_converts_nested_string_and_binary_representations(
+    #[case] payload_type: DataType,
+    #[case] as_view: bool,
+) {
     let table_schema = Arc::new(ArrowSchema::new(vec![
         ArrowField::new("id", DataType::Int32, false),
         ArrowField::new(
@@ -6575,7 +6581,6 @@ async fn test_append_converts_nested_string_and_binary_representations() {
     .unwrap();
 
     let names = representation_array(&DataType::LargeUtf8, &[Some("a"), None, Some("c")]);
-    let payload_type = DataType::BinaryView;
     let payloads = Arc::new(arrow_array::ListArray::new(
         Arc::new(ArrowField::new("item", payload_type.clone(), true)),
         arrow_buffer::OffsetBuffer::from_lengths([2, 0, 1]),
@@ -6585,6 +6590,15 @@ async fn test_append_converts_nested_string_and_binary_representations() {
         ),
         Some(arrow_buffer::NullBuffer::from(vec![true, false, true])),
     )) as ArrayRef;
+    let payloads = if as_view {
+        arrow_cast::cast(
+            &payloads,
+            &DataType::ListView(Arc::new(ArrowField::new_list_field(payload_type, true))),
+        )
+        .unwrap()
+    } else {
+        payloads
+    };
     let value_fields: arrow_schema::Fields = vec![
         ArrowField::new("name", DataType::LargeUtf8, true),
         ArrowField::new("payloads", payloads.data_type().clone(), true),
