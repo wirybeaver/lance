@@ -111,6 +111,18 @@ impl FileFragment {
                 "make_deletions_null requires with_row_id or with_row_address".to_string(),
             ));
         }
+        // Overlay merging and legacy decoding reconstruct the stored layouts.
+        let open_cache = open_cache.filter(|cache| {
+            cache.views.is_empty()
+                || (cache.applies_to(&self.table.manifest, projection)
+                    && self.metadata.overlays.is_empty()
+                    && self.table.manifest.data_storage_format.lance_file_format()
+                        != ConcreteFileVersion::V1)
+        });
+        let mut output_schema = ArrowSchema::from(projection);
+        if let Some(cache) = open_cache {
+            cache.views.apply(&mut output_schema)?;
+        }
         let open_files = self.open_readers(projection, &read_config, open_cache, io_stats.clone());
         let deletion_vec_load = if read_config.ignore_deletions {
             futures::future::Either::Left(futures::future::ready(Ok(None)))
@@ -217,7 +229,7 @@ impl FileFragment {
             deletion_vec,
             row_ids,
             opened_files,
-            ArrowSchema::from(projection),
+            output_schema,
             self.count_rows().await?,
             num_physical_rows,
         );

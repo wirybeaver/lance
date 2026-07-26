@@ -22,6 +22,7 @@ use lance_core::{Error, Result, datatypes::Schema};
 use lance_encoding::decoder::DecoderPlugins;
 use lance_file::reader::{
     CachedFileMetadata, FileMetadataIndex, ProjectedFileReader, ReadEstimate, ReadEstimates,
+    ViewProjection,
 };
 use lance_file::version::ConcreteFileVersion;
 use lance_file::{LanceEncodingsIo, versions as file_versions};
@@ -599,6 +600,12 @@ impl FileFragment {
         } else {
             (reader, file_scheduler)
         };
+        let reader = match open_cache {
+            Some(cache) if !cache.views.is_empty() => {
+                reader.with_view_projection(cache.views.clone())
+            }
+            _ => reader,
+        };
         let mut reader = v2::Reader::new(
             Arc::new(reader),
             schema_per_file,
@@ -732,7 +739,13 @@ impl FileFragment {
             missing_fields.retain(|f| !field_ids_in_files.contains(f) && *f >= 0);
             if !missing_fields.is_empty() {
                 let missing_projection = projection.project_by_ids(&missing_fields, true);
-                let null_reader = NullReader::new(Arc::new(missing_projection), num_rows as u32);
+                let null_reader = NullReader {
+                    schema: Arc::new(missing_projection),
+                    num_rows: num_rows as u32,
+                    views: open_cache
+                        .map(|cache| cache.views.clone())
+                        .unwrap_or_default(),
+                };
                 opened_files.push(Box::new(null_reader));
             }
 
@@ -866,15 +879,12 @@ mod metadata_hint_tests {
 /// data files in a fragment.
 #[derive(Debug, Clone)]
 struct NullReader {
+    views: ViewProjection,
     schema: Arc<Schema>,
     num_rows: u32,
 }
 
 impl NullReader {
-    fn new(schema: Arc<Schema>, num_rows: u32) -> Self {
-        Self { schema, num_rows }
-    }
-
     /// The Arrow schema of the placeholder batches for `projection`.
     ///
     /// When a nested child is added to an existing parent, the parent lands
@@ -882,14 +892,18 @@ impl NullReader {
     /// NOT NULL; the later merge with the data files rebuilds it from the
     /// parent's real data. Mark the placeholder fields nullable so the batch
     /// is not rejected for violating a constraint the merged result satisfies.
-    fn nullable_schema(projection: &Schema) -> Arc<ArrowSchema> {
-        let schema = ArrowSchema::from(projection);
+    fn nullable_schema(&self, projection: &Schema) -> Result<Arc<ArrowSchema>> {
+        let mut schema = ArrowSchema::from(projection);
+        self.views.apply(&mut schema)?;
         let fields = schema
             .fields()
             .iter()
             .map(|f| f.as_ref().clone().with_nullable(true))
             .collect::<Vec<_>>();
-        Arc::new(ArrowSchema::new_with_metadata(fields, schema.metadata))
+        Ok(Arc::new(ArrowSchema::new_with_metadata(
+            fields,
+            schema.metadata,
+        )))
     }
 
     fn batch(projection: Arc<ArrowSchema>, num_rows: usize) -> RecordBatch {
@@ -919,24 +933,26 @@ impl GenericFileReader for NullReader {
         projection: Arc<Schema>,
     ) -> BoxFuture<'_, Result<ReadBatchTaskStream>> {
         let mut remaining_rows = ranges.iter().map(|r| r.end - r.start).sum::<u64>();
-        let projection = Self::nullable_schema(projection.as_ref());
+        async move {
+            let projection = self.nullable_schema(projection.as_ref())?;
+            let task_iter = std::iter::from_fn(move || {
+                if remaining_rows == 0 {
+                    return None;
+                }
 
-        let task_iter = std::iter::from_fn(move || {
-            if remaining_rows == 0 {
-                return None;
-            }
+                let num_rows = remaining_rows.min(batch_size as u64) as usize;
+                remaining_rows -= num_rows as u64;
+                let batch = Self::batch(projection.clone(), num_rows);
+                let task = ReadBatchTask {
+                    task: futures::future::ready(Ok(batch)).boxed(),
+                    num_rows: num_rows as u32,
+                };
+                Some(task)
+            });
 
-            let num_rows = remaining_rows.min(batch_size as u64) as usize;
-            remaining_rows -= num_rows as u64;
-            let batch = Self::batch(projection.clone(), num_rows);
-            let task = ReadBatchTask {
-                task: futures::future::ready(Ok(batch)).boxed(),
-                num_rows: num_rows as u32,
-            };
-            Some(task)
-        });
-
-        async move { Ok(futures::stream::iter(task_iter).boxed()) }.boxed()
+            Ok(futures::stream::iter(task_iter).boxed())
+        }
+        .boxed()
     }
 
     fn read_all_tasks(

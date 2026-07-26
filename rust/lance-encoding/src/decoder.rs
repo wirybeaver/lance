@@ -269,6 +269,8 @@ use crate::repdef::{CompositeRepDefUnraveler, RepDefUnraveler};
 use crate::{BufferScheduler, EncodingsIo, SubmittedIoRequest};
 
 mod late_reads;
+mod view_projection;
+pub use view_projection::ViewProjection;
 
 pub(crate) use late_reads::LateReadGuard;
 use late_reads::{Charge, LateWindow};
@@ -3301,6 +3303,15 @@ impl ReusableStructuralScheduler {
             validate_on_decode: decoder_config.validate_on_decode,
             inline_scheduling: decoder_config.inline_scheduling,
         })
+    }
+
+    /// Select the Arrow layouts of the root decoder without changing the
+    /// stored fields used by the page schedulers.
+    pub fn with_view_projection(mut self, views: &ViewProjection) -> Result<Self> {
+        if !views.is_empty() {
+            views.apply(Arc::make_mut(&mut self.arrow_schema))?;
+        }
+        Ok(self)
     }
 
     pub fn arrow_schema(&self) -> &Arc<ArrowSchema> {

@@ -1668,7 +1668,10 @@ impl StructuralCompositeDecodeArrayTask {
             return None;
         }
         match self.data_type {
-            DataType::Utf8 | DataType::Binary => Some(32),
+            // View projections use the same page buffers as their stored types.
+            DataType::Utf8 | DataType::Binary | DataType::Utf8View | DataType::BinaryView => {
+                Some(32)
+            }
             DataType::LargeUtf8 | DataType::LargeBinary => Some(64),
             _ => None,
         }
@@ -3136,6 +3139,7 @@ mod tests {
 
         #[rstest]
         #[case::utf8(DataType::Utf8, 32, true)]
+        #[case::utf8_view(DataType::Utf8View, 32, true)]
         #[case::large_utf8(DataType::LargeUtf8, 64, true)]
         #[case::binary(DataType::Binary, 32, true)]
         #[case::large_binary(DataType::LargeBinary, 64, true)]

@@ -524,3 +524,38 @@ async fn test_filtered_read_multi_column_fields_through_open_cache() {
         }
     }
 }
+
+#[tokio::test]
+async fn predicate_only_string_view() {
+    let fixture = TestFixture::new().await;
+    let options = FilteredReadOptions::basic_full_read(&fixture.dataset)
+        .with_projection(
+            fixture
+                .dataset
+                .empty_projection()
+                .union_column("not_indexed", OnMissing::Error)
+                .unwrap(),
+        )
+        .with_filter_plan(
+            fixture
+                .filter_plan("contains(recheck_idx, 'cat')", false)
+                .await,
+        );
+    let fragments = plan_scoped_fragments(&fixture, &options, None).await;
+    let first = &fragments[0];
+    let reader = first
+        .fragment
+        .open_with_open_cache(
+            &first.schemas.read_schema,
+            first.frag_read_config(),
+            &first.schemas.open_cache,
+            None,
+        )
+        .await
+        .unwrap();
+    let batch = reader.read_range_as_batch(0..1).await.unwrap();
+    assert_eq!(batch["recheck_idx"].data_type(), &DataType::Utf8View);
+    // Later fragments have no recheck_idx column and must not match.
+    let expected = UInt32Array::from_iter_values((0..100).filter(|value| value % 3 != 2));
+    fixture.test_plan(options, &expected).await;
+}

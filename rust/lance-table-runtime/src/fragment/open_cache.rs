@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use lance_core::datatypes::Schema;
-use lance_file::reader::ReaderProjection;
+use lance_file::reader::{ReaderProjection, ViewProjection};
 use lance_table::format::{DataFile, Manifest};
 
 /// The part of opening a current-format data file that depends only on the
@@ -65,6 +65,7 @@ impl FileOpenState {
 pub struct FragmentOpenCache {
     manifest: Arc<Manifest>,
     projection: Arc<Schema>,
+    pub(super) views: ViewProjection,
     entries: Mutex<Vec<Arc<FileOpenState>>>,
 }
 
@@ -97,8 +98,16 @@ impl FragmentOpenCache {
         Self {
             manifest,
             projection,
+            views: ViewProjection::default(),
             entries: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Prefer the given view layouts when opening current-format fragments
+    /// without overlays. Legacy and overlay reads retain offset arrays.
+    pub fn with_preferred_views(mut self, views: ViewProjection) -> Self {
+        self.views = views;
+        self
     }
 
     pub(super) fn applies_to(&self, manifest: &Arc<Manifest>, projection: &Schema) -> bool {

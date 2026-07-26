@@ -1236,17 +1236,18 @@ impl FilteredReadStream {
                     None
                 };
 
-                let schemas = read_schemas
-                    .entry(Arc::as_ptr(&read_projection))
-                    .or_insert_with(|| {
-                        Arc::new(FragmentReadSchemas::new(
-                            dataset,
-                            &read_projection,
-                            output_schema.clone(),
-                            materialize_blob_v2_binary,
-                        ))
-                    })
-                    .clone();
+                let schemas = match read_schemas.entry(Arc::as_ptr(&read_projection)) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => entry.insert(Arc::new(FragmentReadSchemas::new(
+                        dataset,
+                        &read_projection,
+                        output_schema.clone(),
+                        materialize_blob_v2_binary,
+                        physical_filter.as_deref(),
+                        &projection,
+                    )?)),
+                }
+                .clone();
 
                 // Coalescing can widen the physical ranges across deleted rows.
                 let ignore_deletions = plan.ranges_exclude_deletions && selected_offsets.is_none();

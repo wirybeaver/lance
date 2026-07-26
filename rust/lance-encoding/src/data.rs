@@ -801,6 +801,27 @@ impl VariableWidthBlock {
     // scan, measurably cheaper than Arrow's element-wise checked build) and only
     // falls back to Arrow's checked build for the cold cases.
     fn into_arrow(self, data_type: DataType, _validate: bool) -> Result<ArrayData> {
+        if matches!(data_type, DataType::Utf8View | DataType::BinaryView) {
+            let base = match (&data_type, self.bits_per_offset) {
+                (DataType::Utf8View, 32) => DataType::Utf8,
+                (DataType::Utf8View, 64) => DataType::LargeUtf8,
+                (DataType::BinaryView, 32) => DataType::Binary,
+                (DataType::BinaryView, 64) => DataType::LargeBinary,
+                _ => return Err(self.layout_error(&data_type, "expected 32- or 64-bit offsets")),
+            };
+            let offsets = self.into_arrow(base, true)?;
+            // Arrow's single-buffer conversion requires a backing buffer smaller than 4 GiB.
+            // Larger blocks can still share their data by addressing slices of that buffer.
+            if offsets.buffers()[1].len() >= u32::MAX as usize {
+                return match offsets.data_type() {
+                    DataType::LargeUtf8 | DataType::LargeBinary => {
+                        Self::large_buffer_views::<i64>(&offsets, data_type)
+                    }
+                    _ => Self::large_buffer_views::<i32>(&offsets, data_type),
+                };
+            }
+            return Ok(arrow_cast::cast(&make_array(offsets), &data_type)?.into_data());
+        }
         let Some(expected_bits_per_offset) = Self::expected_bits_per_offset(&data_type) else {
             // Not an [offsets, bytes] layout we know how to prove; let Arrow
             // check it.
@@ -821,6 +842,44 @@ impl VariableWidthBlock {
         }
         let proof = self.validate_layout(&data_type)?;
         Ok(self.into_arrow_unchecked(data_type, proof))
+    }
+
+    fn large_buffer_views<O: ArrowNativeType>(
+        base: &ArrayData,
+        data_type: DataType,
+    ) -> Result<ArrayData> {
+        if base.is_empty() {
+            return Ok(new_empty_array(&data_type).into_data());
+        }
+        let bytes = &base.buffers()[1];
+        let mut buffers = vec![bytes.clone()];
+        let mut origin = 0;
+        let mut views = Vec::with_capacity(base.len());
+        let offsets = ScalarBuffer::<O>::new(base.buffers()[0].clone(), 0, base.len() + 1);
+        for pair in offsets.windows(2) {
+            let start = pair[0].as_usize();
+            let end = pair[1].as_usize();
+            if end - start > u32::MAX as usize {
+                return Err(Error::not_supported(format!(
+                    "A {}-byte value cannot fit in an Arrow {data_type}",
+                    end - start
+                )));
+            }
+            if start - origin > u32::MAX as usize {
+                origin = start;
+                buffers.push(bytes.slice(origin));
+            }
+            views.push(arrow_array::builder::make_view(
+                &bytes[start..end],
+                (buffers.len() - 1) as u32,
+                (start - origin) as u32,
+            ));
+        }
+        buffers.insert(0, Buffer::from_vec(views));
+        Ok(ArrayData::builder(data_type)
+            .len(base.len())
+            .buffers(buffers)
+            .build()?)
     }
 
     /// The offset width Arrow mandates for `data_type`, or `None` if the type
