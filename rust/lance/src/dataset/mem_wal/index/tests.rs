@@ -414,7 +414,7 @@ fn fts_index_metadata(index_version: i32) -> IndexMetadata {
     fts_index_metadata_with_details(index_version, None)
 }
 
-fn fts_index_metadata_with_details(
+pub(super) fn fts_index_metadata_with_details(
     index_version: i32,
     details: Option<pbold::InvertedIndexDetails>,
 ) -> IndexMetadata {
@@ -745,7 +745,7 @@ fn fts_registry_routes_row_and_element_targets_independently() {
     }
 }
 
-fn fts_params(resolved: &ResolvedIndex) -> &FtsParams {
+pub(super) fn fts_params(resolved: &ResolvedIndex) -> &FtsParams {
     (resolved.params.as_ref() as &dyn std::any::Any)
         .downcast_ref()
         .unwrap()

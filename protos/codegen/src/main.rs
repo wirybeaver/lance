@@ -167,6 +167,10 @@ fn generate_index(
     let cache_proto_dir = repo_root.join("rust/lance-index/protos-cache");
     let mut config = config(&out_dir)?;
     config.enable_type_names();
+    config.enum_attribute(
+        ".lance.table.InvertedIndexDetails.JsonTokenizerMode",
+        r#"#[derive(serde::Serialize, serde::Deserialize)] #[serde(rename_all = "snake_case")]"#,
+    );
     config.compile_protos(&[proto_dir.join("index_old.proto")], &[&proto_dir])?;
     config.extern_path(".lance.table", "crate::pbold");
     config.compile_protos(

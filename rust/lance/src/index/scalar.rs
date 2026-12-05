@@ -121,11 +121,12 @@ impl TrainingRequest {
             ))?;
 
         let mut fields = Vec::with_capacity(3);
-        fields.push(arrow_schema::Field::new(
-            VALUE_COLUMN_NAME,
-            column_field.data_type(),
-            true,
-        ));
+        // Keep extension metadata so an empty JSON build selects the same tokenizer.
+        fields.push(
+            arrow_schema::Field::from(column_field)
+                .with_name(VALUE_COLUMN_NAME)
+                .with_nullable(true),
+        );
         if criteria.needs_row_ids {
             fields.push(arrow_schema::Field::new(
                 ROW_ID,
