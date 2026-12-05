@@ -776,9 +776,9 @@ impl<'a> CreateIndexBuilder<'a> {
                 // Empty bitmap for untrained indices
                 Some(roaring::RoaringBitmap::new())
             },
+            index_feature_flags: IndexMetadata::features_for_details(&created_index_details),
             index_details: Some(Arc::new(created_index_details)),
             index_version: created_index_version as i32,
-            index_feature_flags: 0,
             created_at: Some(chrono::Utc::now()),
             base_id: None,
             files: Some(created_index_files),
@@ -990,9 +990,11 @@ impl<'a> CreateIndexBuilder<'a> {
                 covering_fields: vec![],
                 dataset_version: self.dataset.manifest.version,
                 fragment_bitmap: Some(roaring::RoaringBitmap::new()),
+                index_feature_flags: IndexMetadata::features_for_details(
+                    &created_index.index_details,
+                ),
                 index_details: Some(Arc::new(created_index.index_details)),
                 index_version: created_index.index_version as i32,
-                index_feature_flags: 0,
                 created_at: Some(chrono::Utc::now()),
                 base_id: None,
                 files: Some(index_files_to_table(created_index.files)),
@@ -1080,9 +1082,11 @@ impl<'a> CreateIndexBuilder<'a> {
                 covering_fields: vec![],
                 dataset_version: self.dataset.manifest.version,
                 fragment_bitmap: Some(fragment_ids.into_iter().collect()),
+                index_feature_flags: IndexMetadata::features_for_details(
+                    &created_index.index_details,
+                ),
                 index_details: Some(Arc::new(created_index.index_details)),
                 index_version: created_index.index_version as i32,
-                index_feature_flags: 0,
                 created_at: Some(chrono::Utc::now()),
                 base_id: None,
                 files: Some(index_files_to_table(created_index.files)),

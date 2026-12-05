@@ -1005,6 +1005,8 @@ impl Transaction {
             if replacements.len() > 1 {
                 replacement.index_details =
                     Some(Arc::new(rewritten_index.new_index_details.clone()));
+                replacement.index_feature_flags =
+                    IndexMetadata::features_for_details(&rewritten_index.new_index_details);
                 replacement.index_version = rewritten_index.new_index_version as i32;
                 replacement.clustering_id = None;
                 replacement.metadata = Default::default();
