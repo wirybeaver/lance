@@ -181,7 +181,7 @@ impl InvertedIndex {
 
     pub(super) fn index_version(&self) -> u32 {
         if self.results_are_row_addresses {
-            return INVERTED_ROW_ADDR_DOMAIN_VERSION;
+            return crate::scalar::inverted::InvertedIndexPlugin::write_version(&self.params, true);
         }
         if self.params.get_document_granularity().is_list_element() {
             return INVERTED_INDEX_VERSION_V3;
@@ -220,10 +220,15 @@ impl InvertedIndex {
     }
 
     fn to_builder_with_offset_inner(&self, fragment_mask: Option<u64>) -> InvertedIndexBuilder {
+        let mut params = self.params.clone();
+        if params.lance_tokenizer.as_deref() == Some("json") && params.json_tokenizer_mode.is_none()
+        {
+            params.json_tokenizer_mode = Some(JsonTokenizerMode::SingleDocument);
+        }
         if self.is_legacy() {
             // for legacy format, we re-create the index in the new format
             InvertedIndexBuilder::from_existing_index(
-                self.params.clone(),
+                params,
                 None,
                 Vec::new(),
                 self.token_set_format,
@@ -246,7 +251,7 @@ impl InvertedIndex {
             };
 
             InvertedIndexBuilder::from_existing_index(
-                self.params.clone(),
+                params,
                 Some(self.store.clone()),
                 partitions,
                 self.token_set_format,
@@ -812,7 +817,9 @@ impl InvertedIndex {
                         "FTS partitions have inconsistent document coordinate ranks".to_string(),
                     ));
                 }
-                params.document_granularity = if coordinate_rank == 0 {
+                params.document_granularity = if coordinate_rank == 0
+                    || params.json_tokenizer_mode == Some(JsonTokenizerMode::FlattenedSubDocs)
+                {
                     DocumentGranularity::Row
                 } else {
                     DocumentGranularity::ListElement
@@ -943,7 +950,9 @@ impl InvertedIndex {
                         "FTS partitions have inconsistent document coordinate ranks".to_string(),
                     ));
                 }
-                params.document_granularity = if coordinate_rank == 0 {
+                params.document_granularity = if coordinate_rank == 0
+                    || params.json_tokenizer_mode == Some(JsonTokenizerMode::FlattenedSubDocs)
+                {
                     DocumentGranularity::Row
                 } else {
                     DocumentGranularity::ListElement

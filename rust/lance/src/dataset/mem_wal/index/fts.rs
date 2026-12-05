@@ -63,11 +63,15 @@ use lance_core::datatypes::Schema as LanceSchema;
 use lance_core::{Error, Result};
 use lance_index::scalar::IndexStore as _;
 use lance_index::scalar::InvertedIndexParams;
-use lance_index::scalar::inverted::query::{FtsQuery, Operator, Tokens, collect_query_tokens};
-use lance_index::scalar::inverted::tokenizer::document_tokenizer::{DocType, LanceTokenizer};
+use lance_index::scalar::inverted::query::{
+    FtsQuery, Operator, Tokens, collect_query_tokens, effective_json_query_operator,
+};
+use lance_index::scalar::inverted::tokenizer::document_tokenizer::{
+    DocType, JsonTokenizerMode, LanceTokenizer,
+};
 use lance_index::scalar::inverted::{DocSet, MemBM25Scorer, Scorer, TokenSet, select_fuzzy_terms};
 use lance_table::format::IndexMetadata;
-use lance_tokenizer::{SimpleTokenizer, TextAnalyzer, TokenStream};
+use lance_tokenizer::{SimpleTokenizer, TextAnalyzer, Token, TokenStream};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -1411,6 +1415,7 @@ pub struct FtsMemIndex {
     resolved_field: OnceLock<ResolvedFtsField>,
 
     tokenizer_pool: Arc<TokenizerPool>,
+    flattened_sub_docs: bool,
     /// Writer-only tokenizer slot. Held under a Mutex purely so `insert`
     /// can take `&self`. Single-writer assumption means this is uncontested.
     writer_tokenizer: Mutex<Box<dyn LanceTokenizer>>,
@@ -1546,6 +1551,7 @@ impl QueryLocalFtsIndex {
                 params: self.inner.params.clone(),
                 resolved_field,
                 tokenizer_pool: self.inner.tokenizer_pool.clone(),
+                flattened_sub_docs: self.inner.flattened_sub_docs,
                 writer_tokenizer: Mutex::new(self.inner.tokenizer_pool.acquire()),
                 state: ArcSwap::from(IndexState::empty()),
                 freeze_threshold_rows: self.inner.freeze_threshold_rows,
@@ -1765,6 +1771,8 @@ impl FtsMemIndex {
         pool: TokenizerPool,
         background_maintenance: bool,
     ) -> Self {
+        let flattened_sub_docs =
+            pool.template.json_tokenizer_mode() == Some(JsonTokenizerMode::FlattenedSubDocs);
         let writer_tokenizer = pool.template.box_clone();
         Self {
             field_id,
@@ -1772,6 +1780,7 @@ impl FtsMemIndex {
             params,
             resolved_field: OnceLock::new(),
             tokenizer_pool: Arc::new(pool),
+            flattened_sub_docs,
             writer_tokenizer: Mutex::new(writer_tokenizer),
             state: ArcSwap::from(IndexState::empty()),
             freeze_threshold_rows: Self::DEFAULT_FREEZE_THRESHOLD_ROWS,
@@ -1948,7 +1957,6 @@ impl FtsMemIndex {
 
     /// Serial reference insert: one batch tokenized on the writer thread.
     /// The equivalence tests pin [`Self::insert_rows`] to it.
-    #[cfg(test)]
     fn insert_batch(&self, batch: &RecordBatch, row_offset: u64) -> Result<()> {
         self.insert_batch_with_keys(
             batch,
@@ -1994,38 +2002,42 @@ impl FtsMemIndex {
         let mut query_local_corpus_total_tokens = 0u64;
         let preserve_zero_token_documents =
             self.params.get_document_granularity().is_list_element();
+        let discount_overlaps = tokenizer.discount_overlaps();
         let mut index_document = |key: DocumentKey, text: &str| -> Result<()> {
-            let document_position = document_position_start + documents.len() as u64;
-            let (num_tokens, retained_term) = match allowed_terms {
-                Some(allowed_terms) => index_text_filtered(
-                    text,
+            for node in tokenizer.documents_with_parents(text)? {
+                let document_position = document_position_start + documents.len() as u64;
+                let (num_tokens, retained_term) = index_tokens(
+                    node.tokens,
                     document_position,
-                    tokenizer,
+                    discount_overlaps,
                     &mut term_builders,
                     allowed_terms,
-                )?,
-                None => (
-                    index_text(text, document_position, tokenizer, &mut term_builders)?,
-                    false,
-                ),
-            };
-            let belongs_in_corpus = preserve_zero_token_documents || num_tokens > 0;
-            if allowed_terms.is_some() && belongs_in_corpus {
-                query_local_corpus_doc_count = query_local_corpus_doc_count
-                    .checked_add(1)
-                    .ok_or_else(|| Error::internal("query-local FTS document count overflow"))?;
-                query_local_corpus_total_tokens = query_local_corpus_total_tokens
-                    .checked_add(num_tokens as u64)
-                    .ok_or_else(|| Error::internal("query-local FTS total token count overflow"))?;
-            }
-            let retain_document = if allowed_terms.is_some() {
-                retained_term
-            } else {
-                belongs_in_corpus
-            };
-            if retain_document {
-                documents.push(DocumentMetadata { key, num_tokens });
-                total_tokens += num_tokens as u64;
+                )?;
+                let belongs_in_corpus = preserve_zero_token_documents || num_tokens > 0;
+                if allowed_terms.is_some() && belongs_in_corpus {
+                    query_local_corpus_doc_count =
+                        query_local_corpus_doc_count.checked_add(1).ok_or_else(|| {
+                            Error::internal("query-local FTS document count overflow")
+                        })?;
+                    query_local_corpus_total_tokens = query_local_corpus_total_tokens
+                        .checked_add(num_tokens as u64)
+                        .ok_or_else(|| {
+                            Error::internal("query-local FTS total token count overflow")
+                        })?;
+                }
+                let retain_document = if allowed_terms.is_some() {
+                    retained_term
+                } else {
+                    belongs_in_corpus
+                };
+                if retain_document {
+                    let mut key = key.clone();
+                    if self.flattened_sub_docs {
+                        key.doc_index.extend([node.id, node.parent]);
+                    }
+                    documents.push(DocumentMetadata { key, num_tokens });
+                    total_tokens += num_tokens as u64;
+                }
             }
             Ok(())
         };
@@ -2109,6 +2121,12 @@ impl FtsMemIndex {
     /// time with [`Self::insert_batch_with_keys`]; on error, every batch before
     /// the failing one is published, as in the serial loop.
     fn insert_rows(&self, batches: &[(&RecordBatch, u64)], min_run_bytes: usize) -> Result<()> {
+        if self.flattened_sub_docs {
+            for (batch, offset) in batches {
+                self.insert_batch(batch, *offset)?;
+            }
+            return Ok(());
+        }
         let mut start = 0;
         while start < batches.len() {
             // Bound how much tokenized-but-unpublished state a window holds.
@@ -2355,8 +2373,11 @@ impl FtsMemIndex {
                     }
                     let st = index.state.load_full();
                     let tokens = index.analyze_for_search(&query.terms);
+                    let operator = index.effective_match_operator(&tokens, query.operator);
                     let rows = index
-                        .search_match_with_scorer(&st, &tokens, query.operator, scorer)
+                        .collapse_sub_docs(
+                            index.search_match_with_scorer(&st, &tokens, operator, scorer),
+                        )
                         .into_iter()
                         .map(|entry| (entry.row_position, entry.score))
                         .collect();
@@ -2366,7 +2387,9 @@ impl FtsMemIndex {
                     let st = index.state.load_full();
                     let tokens = index.analyze_for_search(&query.terms);
                     let rows = index
-                        .search_phrase_with_scorer(&st, &tokens, query.slop, scorer)
+                        .collapse_sub_docs(
+                            index.search_phrase_with_scorer(&st, &tokens, query.slop, scorer),
+                        )
                         .into_iter()
                         .map(|entry| (entry.row_position, entry.score))
                         .collect();
@@ -2502,13 +2525,13 @@ impl FtsMemIndex {
     pub fn search(&self, term: &str) -> Vec<FtsEntry> {
         let st = self.state.load_full();
         let tokens = self.analyze_for_search(term);
-        self.search_match(
+        self.collapse_sub_docs(self.search_match(
             &st.snapshot(),
             &tokens,
-            Operator::Or,
+            self.effective_match_operator(&tokens, Operator::Or),
             &SearchOptions::new(),
             RowPosition::MAX,
-        )
+        ))
     }
 
     /// Search for documents containing an exact phrase, optionally allowing
@@ -2516,7 +2539,7 @@ impl FtsMemIndex {
     pub fn search_phrase(&self, phrase: &str, slop: u32) -> Vec<FtsEntry> {
         let st = self.state.load_full();
         let tokens = self.analyze_for_search(phrase);
-        self.search_phrase_tokens(&st.snapshot(), &tokens, slop, true)
+        self.collapse_sub_docs(self.search_phrase_tokens(&st.snapshot(), &tokens, slop, true))
     }
 
     /// Freeze the current mutable tail into an immutable partition, so a
@@ -2553,7 +2576,7 @@ impl FtsMemIndex {
     ) -> Vec<FtsEntry> {
         let st = self.state.load_full();
         let tokens = self.tokenize_fuzzy_query(query, fuzziness);
-        self.search_fuzzy_tokens(
+        self.collapse_sub_docs(self.search_fuzzy_tokens(
             &st.snapshot(),
             &tokens,
             Operator::Or,
@@ -2561,7 +2584,7 @@ impl FtsMemIndex {
             0,
             max_expansions,
             true,
-        )
+        ))
     }
 
     /// BM25 OR-search over the query tokens, scored with one corpus-wide
@@ -3142,7 +3165,18 @@ impl FtsMemIndex {
                 ..
             } => {
                 let tokens = self.analyze_for_search(query);
-                let mut results = self.search_match(view, &tokens, *operator, options, max_visible);
+                let operator = self.effective_match_operator(&tokens, *operator);
+                let mut options = options.clone();
+                if self.flattened_sub_docs {
+                    options.limit = None;
+                }
+                let mut results = self.collapse_sub_docs(self.search_match(
+                    view,
+                    &tokens,
+                    operator,
+                    &options,
+                    max_visible,
+                ));
                 apply_boost(&mut results, *boost);
                 results
             }
@@ -3150,8 +3184,12 @@ impl FtsMemIndex {
                 query, slop, boost, ..
             } => {
                 let tokens = self.analyze_for_search(query);
-                let mut results =
-                    self.search_phrase_tokens(view, &tokens, *slop, options.include_tail);
+                let mut results = self.collapse_sub_docs(self.search_phrase_tokens(
+                    view,
+                    &tokens,
+                    *slop,
+                    options.include_tail,
+                ));
                 apply_boost(&mut results, *boost);
                 results
             }
@@ -3165,7 +3203,7 @@ impl FtsMemIndex {
                 ..
             } => {
                 let tokens = self.tokenize_fuzzy_query(query, *fuzziness);
-                let mut results = self.search_fuzzy_tokens(
+                let mut results = self.collapse_sub_docs(self.search_fuzzy_tokens(
                     view,
                     &tokens,
                     *operator,
@@ -3173,7 +3211,7 @@ impl FtsMemIndex {
                     *prefix_length,
                     *max_expansions,
                     options.include_tail,
-                );
+                ));
                 apply_boost(&mut results, *boost);
                 results
             }
@@ -3243,7 +3281,9 @@ impl FtsMemIndex {
     /// explicit positive distance uses a bare `SimpleTokenizer` (no stop words
     /// or stemming); otherwise the index analyzer.
     fn tokenize_fuzzy_query(&self, text: &str, fuzziness: Option<u32>) -> Tokens {
-        if !matches!(fuzziness, Some(distance) if distance > 0) {
+        if matches!(self.tokenizer_pool.template.doc_type(), DocType::Json)
+            || !matches!(fuzziness, Some(distance) if distance > 0)
+        {
             return self.analyze_for_search(text);
         }
         let mut analyzer = TextAnalyzer::from(SimpleTokenizer::default());
@@ -3260,24 +3300,52 @@ impl FtsMemIndex {
         collect_query_tokens(text, tokenizer.get_mut())
     }
 
+    fn effective_match_operator(&self, tokens: &Tokens, operator: Operator) -> Operator {
+        effective_json_query_operator(
+            self.flattened_sub_docs
+                .then_some(JsonTokenizerMode::FlattenedSubDocs),
+            tokens,
+            operator,
+        )
+    }
+
+    fn collapse_sub_docs(&self, entries: Vec<FtsEntry>) -> Vec<FtsEntry> {
+        if !self.flattened_sub_docs {
+            return entries;
+        }
+
+        let mut rows = HashMap::<DocumentKey, FtsEntry>::with_capacity(entries.len());
+        for mut entry in entries {
+            entry.doc_index = None;
+            rows.entry(entry.key())
+                .and_modify(|existing| {
+                    if entry.score > existing.score {
+                        existing.score = entry.score;
+                    }
+                })
+                .or_insert(entry);
+        }
+        let mut rows = rows.into_values().collect::<Vec<_>>();
+        rows.sort_unstable_by(|left, right| {
+            right
+                .score
+                .total_cmp(&left.score)
+                .then_with(|| left.row_position.cmp(&right.row_position))
+                .then_with(|| left.doc_index.cmp(&right.doc_index))
+        });
+        rows
+    }
+
     // ------------------------------------------------------------------
     // Flush to Lance inverted index format
     // ------------------------------------------------------------------
 
-    /// Export the in-memory FTS index to an `InnerBuilder` ready to be
-    /// written to disk.
-    ///
-    /// Stored documents are kept in insert order and retain their positions in
-    /// the forward-written flush data file. `total_rows` is used only to
-    /// validate positions.
-    /// The `index_version` a flushed segment is committed at, and so also the
-    /// column it writes document identities under. A flushed mem-WAL segment
-    /// stays in the pre-migration domain, which
-    /// [`InvertedIndexPlugin::legacy_index_version`] defines for these params.
+    /// Flattened JSON requires v5. Other MemWAL segments retain their pre-migration version.
     pub(crate) fn flushed_index_version(&self) -> u32 {
-        lance_index::scalar::inverted::InvertedIndexPlugin::legacy_index_version(&self.params)
+        lance_index::scalar::inverted::InvertedIndexPlugin::write_version(&self.params, false)
     }
 
+    /// Export the in-memory documents at their positions in the flush data file.
     pub fn to_index_builder(
         &self,
         partition_id: u64,
@@ -3342,10 +3410,11 @@ impl FtsMemIndex {
         let mut original_to_doc_id: HashMap<DocumentKey, u32> =
             HashMap::with_capacity(entries.len());
         for (key, num_tokens) in &entries {
-            let doc_id = if !key.doc_index.is_empty() {
-                docs.append_with_doc_index(key.row_position, *num_tokens, &key.doc_index)?
-            } else {
+            let doc_index = key.doc_index.as_slice();
+            let doc_id = if doc_index.is_empty() {
                 docs.append(key.row_position, *num_tokens)
+            } else {
+                docs.append_with_doc_index(key.row_position, *num_tokens, doc_index)?
             };
             original_to_doc_id.insert(key.clone(), doc_id);
         }
@@ -3649,18 +3718,6 @@ fn index_text(
         .map(|(num_tokens, _)| num_tokens)
 }
 
-fn index_text_filtered(
-    text: &str,
-    document_position: u64,
-    tokenizer: &mut dyn LanceTokenizer,
-    term_builders: &mut FxHashMap<Arc<str>, BatchTermBuilder>,
-    allowed_terms: &FxHashSet<String>,
-) -> Result<(u32, bool)> {
-    index_text_with_predicate(text, document_position, tokenizer, term_builders, |term| {
-        allowed_terms.contains(term)
-    })
-}
-
 #[inline]
 fn index_text_with_predicate(
     text: &str,
@@ -3683,6 +3740,47 @@ fn index_text_with_predicate(
         })?;
         let term = token.text.as_str();
         if retain_term(term) {
+            retained_term = true;
+            if let Some(builder) = term_builders.get_mut(term) {
+                builder.observe(document_position, position);
+            } else {
+                term_builders.insert(
+                    Arc::<str>::from(term),
+                    BatchTermBuilder::with_first(document_position, position),
+                );
+            }
+        }
+        if !discount_overlaps || last_position != Some(token.position) {
+            num_tokens = num_tokens.checked_add(1).ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "document length overflow for document_position={document_position}"
+                ))
+            })?;
+        }
+        last_position = Some(token.position);
+    }
+    Ok((num_tokens, retained_term))
+}
+
+fn index_tokens(
+    tokens: Vec<Token>,
+    document_position: u64,
+    discount_overlaps: bool,
+    term_builders: &mut FxHashMap<Arc<str>, BatchTermBuilder>,
+    allowed_terms: Option<&FxHashSet<String>>,
+) -> Result<(u32, bool)> {
+    let mut num_tokens = 0u32;
+    let mut last_position = None;
+    let mut retained_term = false;
+    for token in tokens {
+        let position = u32::try_from(token.position).map_err(|_| {
+            Error::invalid_input(format!(
+                "token position overflow for document_position={document_position}: token_position={}",
+                token.position
+            ))
+        })?;
+        let term = token.text.as_str();
+        if allowed_terms.is_none_or(|allowed_terms| allowed_terms.contains(term)) {
             retained_term = true;
             if let Some(builder) = term_builders.get_mut(term) {
                 builder.observe(document_position, position);
@@ -5993,11 +6091,17 @@ impl MemIndexSpec {
 mod tests {
     use super::*;
     use arrow_array::builder::{ListBuilder, StringBuilder};
-    use arrow_array::{Array, Int32Array, ListArray, StringArray, StructArray};
+    use arrow_array::{Array, ArrayRef, Int32Array, ListArray, StringArray, StructArray};
     use arrow_buffer::{OffsetBuffer, ScalarBuffer};
     use arrow_schema::{DataType, Field, Fields, Schema as ArrowSchema};
+    use lance_arrow::ARROW_EXT_NAME_KEY;
+    use lance_arrow::json::{ARROW_JSON_EXT_NAME, JsonArray, json_field};
+    use lance_core::cache::LanceCache;
+    use lance_index::scalar::IndexStore;
     use lance_index::scalar::inverted::DocumentGranularity;
     use lance_index::scalar::inverted::query::PhraseQuery;
+    use lance_index::scalar::lance_format::LanceIndexStore;
+    use lance_io::object_store::ObjectStore;
     use rstest::rstest;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
@@ -6007,6 +6111,65 @@ mod tests {
             Field::new("id", DataType::Int32, false),
             Field::new("description", DataType::Utf8, true),
         ]))
+    }
+
+    #[rstest]
+    #[case::arrow_json_text(false)]
+    #[case::stored_jsonb(true)]
+    #[tokio::test]
+    async fn test_json_sub_docs_keep_row_identity_through_flush(
+        #[case] is_jsonb: bool,
+    ) -> Result<()> {
+        let params = serde_json::from_value(serde_json::json!({
+            "lance_tokenizer": "json", "json_tokenizer_mode": "flattened_sub_docs"
+        }))?;
+        let json_text = StringArray::from(vec![
+            Some(r#"{"items":["apple","apple"]}"#),
+            Some(r#"{"items":["apple"]}"#),
+            Some(r#"{"items":["apple","apple","apple"]}"#),
+            None,
+        ]);
+        let (field, values): (Field, ArrayRef) = if is_jsonb {
+            (
+                json_field("json", true),
+                Arc::new(JsonArray::try_from(&json_text)?.into_inner()),
+            )
+        } else {
+            (
+                Field::new("json", DataType::Utf8, true).with_metadata(HashMap::from([(
+                    ARROW_EXT_NAME_KEY.to_string(),
+                    ARROW_JSON_EXT_NAME.to_string(),
+                )])),
+                Arc::new(json_text),
+            )
+        };
+        let batch = RecordBatch::try_new(Arc::new(ArrowSchema::new(vec![field])), vec![values])?;
+        let index =
+            FtsMemIndex::try_with_params_and_maintenance(0, "json".to_string(), params, false)?;
+        index.insert(&batch, 0)?;
+        assert_eq!(rows(index.search("items[*],str,apple")), vec![0, 1, 2]);
+        index.flush();
+        assert_eq!(rows(index.search("items[*],str,apple")), vec![0, 1, 2]);
+        assert_eq!(index.flushed_index_version(), 5);
+        let store = LanceIndexStore::new(
+            Arc::new(ObjectStore::memory()),
+            object_store::path::Path::from("json-index"),
+            Arc::new(LanceCache::no_cache()),
+        );
+        index.to_index_builder(7, 4)?.write(&store).await?;
+        let docs = DocSet::load(
+            store.open_index_file("part_7_docs.lance").await?,
+            false,
+            None,
+        )
+        .await?;
+        assert_eq!(
+            docs.iter().map(|(row_id, _)| *row_id).collect::<Vec<_>>(),
+            vec![0, 0, 1, 2, 2, 2]
+        );
+        assert_eq!(docs.doc_index(0), vec![1, 0]);
+        assert_eq!(docs.doc_index(1), vec![2, 0]);
+        Ok(())
     }
 
     /// A position-enabled index — required for phrase search. The default
@@ -6570,13 +6733,16 @@ mod tests {
             (4, "getUserName getUserName", 6),
             (5, "otherIdentifier", 2),
         ] {
-            let length = if is_filtered {
-                index_text_filtered(text, row, tokenizer.as_mut(), &mut terms, &allowed)
-                    .unwrap()
-                    .0
-            } else {
-                index_text(text, row, tokenizer.as_mut(), &mut terms).unwrap()
-            };
+            let tokens = tokenizer.token_streams_for_doc(text).unwrap().remove(0);
+            let length = index_tokens(
+                tokens,
+                row,
+                tokenizer.discount_overlaps(),
+                &mut terms,
+                is_filtered.then_some(&allowed),
+            )
+            .unwrap()
+            .0;
             assert_eq!(length, expected, "{text}");
         }
         assert_eq!(terms["get"].frequencies, vec![1, 1, 1, 1, 2]);

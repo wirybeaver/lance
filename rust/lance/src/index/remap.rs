@@ -17,7 +17,7 @@ use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use lance_core::ROW_ADDR;
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
-use lance_index::scalar::inverted::{INVERTED_ROW_ADDR_DOMAIN_VERSION, InvertedIndexPlugin};
+use lance_index::scalar::inverted::InvertedIndexPlugin;
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::registry::{TrainingCriteria, TrainingOrdering};
 use lance_index::scalar::{CreatedIndex, index_files_to_table, table_files_to_index};
@@ -267,11 +267,10 @@ pub(crate) async fn remap_index(
                         // row-address domain under stable row ids, and
                         // otherwise the pre-migration version, where a row id
                         // and a row address are the same value.
-                        let index_version = if dataset.manifest.uses_stable_row_ids() {
-                            INVERTED_ROW_ADDR_DOMAIN_VERSION
-                        } else {
-                            InvertedIndexPlugin::legacy_index_version(inverted_index.params())
-                        };
+                        let index_version = InvertedIndexPlugin::write_version(
+                            inverted_index.params(),
+                            dataset.manifest.uses_stable_row_ids(),
+                        );
                         let training_data = load_training_data(
                             dataset,
                             &field_path,

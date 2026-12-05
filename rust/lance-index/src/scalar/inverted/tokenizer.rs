@@ -4,7 +4,7 @@
 use lance_core::deepsize::{Context, DeepSizeOf};
 use lance_core::{Error, Result};
 use serde::{Deserialize, Deserializer, Serialize};
-use std::{env, path::PathBuf};
+use std::{env, path::PathBuf, str::FromStr};
 
 #[cfg(feature = "tokenizer-jieba")]
 mod jieba;
@@ -22,7 +22,7 @@ use lindera::LinderaTokenizerBuilder;
 use crate::pbold;
 use crate::pbold::inverted_index_details::DocumentGranularity as PbDocumentGranularity;
 use crate::scalar::inverted::tokenizer::document_tokenizer::{
-    JsonTokenizer, LanceTokenizer, TextTokenizer,
+    JsonTokenizer, JsonTokenizerMode, LanceTokenizer, TextTokenizer,
 };
 use crate::scalar::inverted::{
     InvertedListFormatVersion, default_fts_format_version_for_block_size,
@@ -264,6 +264,12 @@ pub struct InvertedIndexParams {
     /// Index code operators such as `::`, `->`, and `!=`.
     pub(crate) index_operators: bool,
 
+    /// JSON tokenization mode. `None` means the caller did not provide a mode.
+    /// Existing JSON indexes without this field are interpreted as `SingleDocument`;
+    /// new JSON indexes default this to `FlattenedSubDocs` during index build.
+    #[serde(default)]
+    pub(crate) json_tokenizer_mode: Option<JsonTokenizerMode>,
+
     /// Total memory limit in MiB for the build stage.
     ///
     /// This is split evenly across FTS workers at build time. By default Lance
@@ -339,6 +345,7 @@ struct RawInvertedIndexParams {
     split_on_numerics: Option<bool>,
     preserve_original: Option<bool>,
     index_operators: Option<bool>,
+    json_tokenizer_mode: Option<JsonTokenizerMode>,
     #[serde(rename = "memory_limit", alias = "worker_memory_limit_mb")]
     memory_limit_mb: Option<u64>,
     #[serde(rename = "num_workers")]
@@ -456,6 +463,9 @@ impl RawInvertedIndexParams {
         if let Some(index_operators) = self.index_operators {
             params.index_operators = index_operators;
         }
+        if let Some(json_tokenizer_mode) = self.json_tokenizer_mode {
+            params.json_tokenizer_mode = Some(json_tokenizer_mode);
+        }
         params.memory_limit_mb = self.memory_limit_mb;
         params.num_workers = self.num_workers;
         params.format_version = self.format_version;
@@ -491,7 +501,10 @@ impl TryFrom<&InvertedIndexParams> for pbold::InvertedIndexDetails {
             ),
             document_granularity: PbDocumentGranularity::from(params.document_granularity) as i32,
             posting_format_version: Some(params.resolved_format_version().index_version()),
-            ..Default::default()
+            json_tokenizer_mode: params
+                .json_tokenizer_mode
+                .filter(|mode| *mode == JsonTokenizerMode::FlattenedSubDocs)
+                .map(|mode| mode.as_ref().to_string()),
         })
     }
 }
@@ -511,6 +524,11 @@ impl TryFrom<&pbold::InvertedIndexDetails> for InvertedIndexParams {
                     Some(block_size) => validate_block_size(block_size as usize)?,
                     None => LEGACY_BLOCK_SIZE,
                 },
+                json_tokenizer_mode: details
+                    .json_tokenizer_mode
+                    .as_deref()
+                    .map(JsonTokenizerMode::from_str)
+                    .transpose()?,
                 ..Self::default()
             };
             params.document_granularity = details.document_granularity.try_into()?;
@@ -562,6 +580,11 @@ impl TryFrom<&pbold::InvertedIndexDetails> for InvertedIndexParams {
         params.format_version = details
             .posting_format_version
             .map(|version| resolve_fts_format_version(Some(&version.to_string())))
+            .transpose()?;
+        params.json_tokenizer_mode = details
+            .json_tokenizer_mode
+            .as_deref()
+            .map(JsonTokenizerMode::from_str)
             .transpose()?;
         params.validate(None)?;
         Ok(params)
@@ -717,6 +740,7 @@ impl InvertedIndexParams {
             split_on_numerics: false,
             preserve_original: false,
             index_operators: false,
+            json_tokenizer_mode: None,
             memory_limit_mb: None,
             num_workers: None,
             format_version: None,
@@ -844,6 +868,9 @@ impl InvertedIndexParams {
             // blend is per row, so a list-element index is rejected outright rather
             // than merely required to match its siblings.
             document_granularity: _,
+            // Flattened JSON is excluded by combined_fields validation; these
+            // settings do not change SingleDocument tokenization.
+            json_tokenizer_mode: _,
         } = self;
         lance_tokenizer == &other.lance_tokenizer
             && base_tokenizer == &other.base_tokenizer
@@ -1188,7 +1215,12 @@ impl InvertedIndexParams {
                 tokenizer.has_independent_query_tokens = self.base_tokenizer == "ngram";
                 Ok(Box::new(tokenizer))
             }
-            Some("json") => Ok(Box::new(JsonTokenizer::new(tokenizer))),
+            Some("json") => Ok(Box::new(
+                JsonTokenizer::new(tokenizer).with_mode(
+                    self.json_tokenizer_mode
+                        .unwrap_or(JsonTokenizerMode::SingleDocument),
+                ),
+            )),
             _ => Err(Error::invalid_input(format!(
                 "unknown lance tokenizer {}",
                 self.lance_tokenizer.as_ref().unwrap()
@@ -1905,7 +1937,7 @@ mod tests {
             code_config: None,
             document_granularity: PbDocumentGranularity::Row as i32,
             posting_format_version: None,
-            ..Default::default()
+            json_tokenizer_mode: None,
         };
         let params = InvertedIndexParams::try_from(&old_details).unwrap();
         assert_eq!(params.block_size, 128);
