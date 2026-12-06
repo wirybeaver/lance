@@ -915,10 +915,19 @@ pub(crate) fn normalize_inverted_details(
     index: &IndexMetadata,
     mut details: InvertedIndexDetails,
 ) -> Result<InvertedIndexDetails> {
-    if !matches!(index.index_version, 0..=4) {
+    if !matches!(index.index_version, 0..=5) {
         return Err(Error::invalid_input(format!(
-            "FTS index '{}' has unsupported index_version {}; expected 0, 1, 2, 3, or 4",
+            "FTS index '{}' has unsupported index_version {}; expected 0 through 5",
             index.name, index.index_version
+        )));
+    }
+    if (index.index_version
+        == lance_index::scalar::inverted::INVERTED_FLATTENED_JSON_VERSION as i32)
+        != (details.json_tokenizer_mode.as_deref() == Some("flattened_sub_docs"))
+    {
+        return Err(Error::invalid_input(format!(
+            "FTS index '{}' has incompatible index_version {} and json_tokenizer_mode {:?}",
+            index.name, index.index_version, details.json_tokenizer_mode
         )));
     }
     if details.posting_format_version.is_none() {
@@ -1679,7 +1688,7 @@ mod tests {
             dataset_version: 1,
             fragment_bitmap: None,
             index_details: None,
-            index_version: 5,
+            index_version: 6,
             created_at: None,
             base_id: None,
             files: None,
@@ -1690,7 +1699,7 @@ mod tests {
 
         let err = normalize_inverted_details(&metadata, details).unwrap_err();
 
-        assert!(err.to_string().contains("unsupported index_version 5"));
+        assert!(err.to_string().contains("unsupported index_version 6"));
     }
 
     #[test]

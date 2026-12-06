@@ -114,6 +114,7 @@ pub fn select_fuzzy_terms<E>(
     }
     Ok(
         Tokens::with_positions(terms, positions, tokens.token_type().clone())
-            .with_term_groups(groups),
+            .with_term_groups(groups)
+            .with_json_predicates(tokens.json_predicates().to_vec()),
     )
 }

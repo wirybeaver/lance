@@ -63,9 +63,7 @@ use lance_core::datatypes::Schema as LanceSchema;
 use lance_core::{Error, Result};
 use lance_index::scalar::IndexStore as _;
 use lance_index::scalar::InvertedIndexParams;
-use lance_index::scalar::inverted::query::{
-    FtsQuery, Operator, Tokens, collect_query_tokens, effective_json_query_operator,
-};
+use lance_index::scalar::inverted::query::{FtsQuery, Operator, Tokens, collect_query_tokens};
 use lance_index::scalar::inverted::tokenizer::document_tokenizer::{
     DocType, JsonTokenizerMode, LanceTokenizer,
 };
@@ -2026,7 +2024,7 @@ impl FtsMemIndex {
                         })?;
                 }
                 let retain_document = if allowed_terms.is_some() {
-                    retained_term
+                    retained_term || self.flattened_sub_docs
                 } else {
                     belongs_in_corpus
                 };
@@ -2373,7 +2371,7 @@ impl FtsMemIndex {
                     }
                     let st = index.state.load_full();
                     let tokens = index.analyze_for_search(&query.terms);
-                    let operator = index.effective_match_operator(&tokens, query.operator);
+                    let operator = query.operator;
                     let rows = index
                         .collapse_sub_docs(
                             index.search_match_with_scorer(&st, &tokens, operator, scorer),
@@ -2528,7 +2526,7 @@ impl FtsMemIndex {
         self.collapse_sub_docs(self.search_match(
             &st.snapshot(),
             &tokens,
-            self.effective_match_operator(&tokens, Operator::Or),
+            Operator::Or,
             &SearchOptions::new(),
             RowPosition::MAX,
         ))
@@ -2593,6 +2591,74 @@ impl FtsMemIndex {
     /// pruning threshold, then each partition's WAND prunes against the
     /// shared rising threshold (instead of every partition cold-starting).
     /// Without a limit, an exact O(matches) scan across partitions + tail.
+    fn search_json_nodes(
+        &self,
+        view: &IndexSnapshot<'_>,
+        tokens: &Tokens,
+        operator: Operator,
+        scorer: &MemBM25Scorer,
+        include_tail: bool,
+    ) -> Vec<FtsEntry> {
+        let mut hits = lance_index::scalar::inverted::json_match::JsonMatch::new(tokens, operator)
+            .expect("JSON tokenizer emits path,type,value terms");
+        for part in view.state.partitions.iter() {
+            let docs = &part.docs;
+            for id in 0..docs.len() as u32 {
+                hits.add_node(
+                    docs.row_id(id),
+                    docs.coordinate(id, 0),
+                    docs.coordinate(id, 1),
+                );
+            }
+        }
+        if include_tail {
+            for batch in view.tail.batches.iter().take(view.tail.visible_count) {
+                for doc in &batch.documents {
+                    hits.add_node(
+                        doc.key.row_position,
+                        doc.key.doc_index[0],
+                        doc.key.doc_index[1],
+                    );
+                }
+            }
+        }
+        for (i, term) in tokens.into_iter().enumerate() {
+            let terms = std::slice::from_ref(term);
+            let mut collect = |entries: Vec<FtsEntry>| {
+                for hit in entries {
+                    let node = hit
+                        .doc_index
+                        .as_ref()
+                        .expect("flattened JSON document has coordinates")[0];
+                    hits.add_hit(i, hit.row_position, node, hit.score);
+                }
+            };
+            for part in view.state.partitions.iter() {
+                collect(part.search_match(terms, Operator::Or, scorer));
+            }
+            if include_tail {
+                collect(score_terms(
+                    &view.tail,
+                    &view.state.tail.terms,
+                    terms,
+                    Operator::Or,
+                    scorer,
+                    f32::NEG_INFINITY,
+                    true,
+                ));
+            }
+        }
+        hits.finish()
+            .expect("MemWAL snapshot contains complete JSON rows")
+            .into_iter()
+            .map(|(row_position, score)| FtsEntry {
+                row_position,
+                score,
+                doc_index: None,
+            })
+            .collect()
+    }
+
     fn search_match(
         &self,
         view: &IndexSnapshot<'_>,
@@ -2601,6 +2667,19 @@ impl FtsMemIndex {
         options: &SearchOptions,
         max_visible: RowPosition,
     ) -> Vec<FtsEntry> {
+        if self.flattened_sub_docs {
+            let scorer = build_scorer(
+                view.state,
+                &view.tail,
+                &query_tokens_to_vec(query_tokens),
+                options.include_tail,
+            );
+            return self
+                .search_json_nodes(view, query_tokens, operator, &scorer, options.include_tail)
+                .into_iter()
+                .filter(|entry| entry.row_position <= max_visible)
+                .collect();
+        }
         if operator == Operator::And && has_grouped_terms(query_tokens) {
             let groups = query_position_groups(query_tokens, false)
                 .into_iter()
@@ -2690,6 +2769,9 @@ impl FtsMemIndex {
         operator: Operator,
         scorer: &MemBM25Scorer,
     ) -> Vec<FtsEntry> {
+        if self.flattened_sub_docs {
+            return self.search_json_nodes(&st.snapshot(), query_tokens, operator, scorer, true);
+        }
         if operator == Operator::And && has_grouped_terms(query_tokens) {
             let mut result_map: Option<HashMap<DocumentKey, f32>> = None;
             for group in query_position_groups(query_tokens, false) {
@@ -2959,7 +3041,24 @@ impl FtsMemIndex {
             |_, sources, limit| {
                 let mut candidates = BTreeSet::new();
                 for &source in sources {
-                    let distance = fuzziness.unwrap_or_else(|| auto_fuzziness(source));
+                    let (distance, prefix_length) = if self.flattened_sub_docs {
+                        let fuzzy = lance_index::scalar::inverted::query::fuzzy_term_options(
+                            source,
+                            tokens.token_type(),
+                            Some(JsonTokenizerMode::FlattenedSubDocs),
+                            fuzziness,
+                            prefix_length,
+                        );
+                        (
+                            fuzzy.edit_distance,
+                            fuzzy.exact_prefix.chars().count() as u32,
+                        )
+                    } else {
+                        (
+                            fuzziness.unwrap_or_else(|| auto_fuzziness(source)),
+                            prefix_length,
+                        )
+                    };
                     candidates.extend(
                         self.expand_fuzzy_term(
                             view,
@@ -2992,6 +3091,15 @@ impl FtsMemIndex {
                     .len()
         {
             return Vec::new();
+        }
+        if self.flattened_sub_docs {
+            return self.search_match(
+                view,
+                &expanded,
+                operator,
+                &SearchOptions::new().with_include_tail(include_tail),
+                RowPosition::MAX,
+            );
         }
         match operator {
             Operator::And => self.search_groups_and(view, groups, include_tail),
@@ -3165,7 +3273,7 @@ impl FtsMemIndex {
                 ..
             } => {
                 let tokens = self.analyze_for_search(query);
-                let operator = self.effective_match_operator(&tokens, *operator);
+                let operator = *operator;
                 let mut options = options.clone();
                 if self.flattened_sub_docs {
                     options.limit = None;
@@ -3298,15 +3406,6 @@ impl FtsMemIndex {
     fn analyze_for_search(&self, text: &str) -> Tokens {
         let mut tokenizer = PooledTokenizer::new(&self.tokenizer_pool);
         collect_query_tokens(text, tokenizer.get_mut())
-    }
-
-    fn effective_match_operator(&self, tokens: &Tokens, operator: Operator) -> Operator {
-        effective_json_query_operator(
-            self.flattened_sub_docs
-                .then_some(JsonTokenizerMode::FlattenedSubDocs),
-            tokens,
-            operator,
-        )
     }
 
     fn collapse_sub_docs(&self, entries: Vec<FtsEntry>) -> Vec<FtsEntry> {
@@ -6124,9 +6223,9 @@ mod tests {
             "lance_tokenizer": "json", "json_tokenizer_mode": "flattened_sub_docs"
         }))?;
         let json_text = StringArray::from(vec![
-            Some(r#"{"items":["apple","apple"]}"#),
+            Some(r#"{"items":["apple","apple"],"flags":["on"]}"#),
             Some(r#"{"items":["apple"]}"#),
-            Some(r#"{"items":["apple","apple","apple"]}"#),
+            Some(r#"{"items":["apple","apple","apple","apple"]}"#),
             None,
         ]);
         let (field, values): (Field, ArrayRef) = if is_jsonb {
@@ -6148,8 +6247,16 @@ mod tests {
             FtsMemIndex::try_with_params_and_maintenance(0, "json".to_string(), params, false)?;
         index.insert(&batch, 0)?;
         assert_eq!(rows(index.search("items[*],str,apple")), vec![0, 1, 2]);
+        assert_eq!(
+            rows(index.search("items[1],str,apple;flags[0],str,on")),
+            vec![0, 2]
+        );
         index.flush();
         assert_eq!(rows(index.search("items[*],str,apple")), vec![0, 1, 2]);
+        assert_eq!(
+            rows(index.search("items[1],str,apple;flags[0],str,on")),
+            vec![0, 2]
+        );
         assert_eq!(index.flushed_index_version(), 5);
         let store = LanceIndexStore::new(
             Arc::new(ObjectStore::memory()),
@@ -6165,7 +6272,7 @@ mod tests {
         .await?;
         assert_eq!(
             docs.iter().map(|(row_id, _)| *row_id).collect::<Vec<_>>(),
-            vec![0, 0, 1, 2, 2, 2]
+            vec![0, 0, 0, 1, 2, 2, 2, 2]
         );
         assert_eq!(docs.doc_index(0), vec![1, 0]);
         assert_eq!(docs.doc_index(1), vec![2, 0]);

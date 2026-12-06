@@ -264,9 +264,8 @@ pub struct InvertedIndexParams {
     /// Index code operators such as `::`, `->`, and `!=`.
     pub(crate) index_operators: bool,
 
-    /// JSON tokenization mode. `None` means the caller did not provide a mode.
-    /// Existing JSON indexes without this field are interpreted as `SingleDocument`;
-    /// new JSON indexes default this to `FlattenedSubDocs` during index build.
+    /// JSON document boundaries. An omitted mode means `SingleDocument` for both
+    /// new and existing indices.
     #[serde(default)]
     pub(crate) json_tokenizer_mode: Option<JsonTokenizerMode>,
 
@@ -892,6 +891,19 @@ impl InvertedIndexParams {
 
     pub fn lance_tokenizer(mut self, lance_tokenizer: String) -> Self {
         self.lance_tokenizer = Some(lance_tokenizer);
+        self
+    }
+
+    /// Select how a JSON index groups array elements. Defaults to one document per row.
+    ///
+    /// ```
+    /// use lance_index::scalar::InvertedIndexParams;
+    /// use lance_index::scalar::inverted::document_tokenizer::JsonTokenizerMode;
+    ///
+    /// let params = InvertedIndexParams::default().json_tokenizer_mode(JsonTokenizerMode::FlattenedSubDocs);
+    /// ```
+    pub fn json_tokenizer_mode(mut self, mode: JsonTokenizerMode) -> Self {
+        self.json_tokenizer_mode = Some(mode);
         self
     }
 

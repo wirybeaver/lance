@@ -21,8 +21,10 @@ import org.lance.index.IndexOptions;
 import org.lance.index.IndexParams;
 import org.lance.index.IndexType;
 import org.lance.index.scalar.InvertedIndexParams;
+import org.lance.index.scalar.JsonTokenizerMode;
 import org.lance.index.scalar.NGramIndexParams;
 import org.lance.index.scalar.ScalarIndexParams;
+import org.lance.util.JsonFields;
 
 import com.google.protobuf.CodedInputStream;
 import org.apache.arrow.c.ArrowArrayStream;
@@ -61,6 +63,82 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class LanceScannerFullTextSearchTest {
+
+  @Test
+  void testFlattenedJsonMatchPaths() throws Exception {
+    Schema schema =
+        new Schema(
+            Arrays.asList(
+                Field.nullable("id", new ArrowType.Int(32, true)),
+                JsonFields.jsonUtf8("doc", false)));
+    try (BufferAllocator allocator = new RootAllocator();
+        VectorSchemaRoot root = VectorSchemaRoot.create(schema, allocator)) {
+      root.allocateNew();
+      IntVector ids = (IntVector) root.getVector("id");
+      VarCharVector docs = (VarCharVector) root.getVector("doc");
+      List<String> documents =
+          List.of(
+              "{\"a..b\":1,\"b;c\":\"x;y\"}",
+              "{\"a\":[{\"b\":1}], \"\":{\"[0]\":1}}",
+              "{\"a\":[{\"b\":2},{\"b\":1}], \"\\\\e\":{\"[0]\":1}}",
+              "{\"a\":\"x,number,1\"}",
+              "{\"a,str,x\":1}",
+              "{\"cart\":[{\"sizes\":[42],\"colors\":[\"white\"]},{\"sizes\":[41],\"colors\":[\"red\"]}]}",
+              "{\"cart\":[{\"sizes\":[42],\"colors\":[\"red\"]}]}");
+      for (int i = 0; i < documents.size(); i++) {
+        ids.setSafe(i, i);
+        docs.setSafe(i, documents.get(i).getBytes(StandardCharsets.UTF_8));
+      }
+      root.setRowCount(documents.size());
+      try (Dataset dataset = writeFtsTestDataset(allocator, root)) {
+        ScalarIndexParams params =
+            InvertedIndexParams.builder()
+                .baseTokenizer("raw")
+                .jsonTokenizerMode(JsonTokenizerMode.FLATTENED_SUB_DOCS)
+                .build();
+        dataset.createIndex(
+            IndexOptions.builder(
+                    Collections.singletonList("doc"),
+                    IndexType.INVERTED,
+                    IndexParams.builder().setScalarIndexParams(params).build())
+                .build());
+
+        assertEquals(
+            List.of(0), matchedIds(dataset, FullTextQuery.match("a\\.\\.b,number,1", "doc")));
+        assertEquals(
+            List.of(0), matchedIds(dataset, FullTextQuery.match("b\\;c,str,x\\;y", "doc")));
+        assertEquals(
+            List.of(1, 2), matchedIds(dataset, FullTextQuery.match("a[*].b,number,1", "doc")));
+        assertEquals(
+            List.of(1), matchedIds(dataset, FullTextQuery.match("a[0].b,number,1", "doc")));
+        assertEquals(
+            List.of(1), matchedIds(dataset, FullTextQuery.match("\\e.\\[0\\],number,1", "doc")));
+        assertEquals(
+            List.of(2), matchedIds(dataset, FullTextQuery.match("\\\\e.\\[0\\],number,1", "doc")));
+        assertEquals(
+            List.of(3), matchedIds(dataset, FullTextQuery.match("a,str,x,number,1", "doc")));
+        assertEquals(
+            List.of(4), matchedIds(dataset, FullTextQuery.match("a\\,str\\,x,number,1", "doc")));
+        String terms = "cart[*].sizes[0],number,42;cart[*].colors[0],str,red";
+        assertEquals(List.of(5, 6), matchedIds(dataset, FullTextQuery.match(terms, "doc")));
+        assertEquals(
+            List.of(6),
+            matchedIds(
+                dataset,
+                FullTextQuery.match(
+                    terms, "doc", 1.0f, Optional.of(0), 50, FullTextQuery.Operator.AND, 0)));
+      }
+    }
+  }
+
+  private static List<Integer> matchedIds(Dataset dataset, FullTextQuery query) throws Exception {
+    ScanOptions options =
+        new ScanOptions.Builder().columns(List.of("id")).fullTextQuery(query).build();
+    try (LanceScanner scanner = dataset.newScan(options);
+        ArrowReader reader = scanner.scanBatches()) {
+      return readIds(reader);
+    }
+  }
 
   @Test
   void testNamedFtsOptionsCopyAndReset() {
@@ -177,7 +255,7 @@ class LanceScannerFullTextSearchTest {
                 Field.nullable("id", new ArrowType.Int(32, true)),
                 Field.nullable("doc", ArrowType.Utf8.INSTANCE),
                 Field.nullable("title", ArrowType.Utf8.INSTANCE)));
-    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    Dataset dataset;
     try (VectorSchemaRoot root = VectorSchemaRoot.create(schema, allocator)) {
       root.allocateNew();
       IntVector ids = (IntVector) root.getVector("id");
@@ -194,22 +272,7 @@ class LanceScannerFullTextSearchTest {
         titles.setSafe(i, "hello".getBytes(StandardCharsets.UTF_8));
       }
       root.setRowCount(documents.size());
-      try (ArrowStreamWriter writer = new ArrowStreamWriter(root, null, out)) {
-        writer.start();
-        writer.writeBatch();
-        writer.end();
-      }
-    }
-    Dataset dataset;
-    try (ArrowStreamReader reader =
-        new ArrowStreamReader(new ByteArrayInputStream(out.toByteArray()), allocator)) {
-      dataset =
-          Dataset.write()
-              .allocator(allocator)
-              .reader(reader)
-              .uri("memory://")
-              .maxRowsPerFile(2)
-              .execute();
+      dataset = writeFtsTestDataset(allocator, root);
     }
     try {
       assertEquals(2, dataset.getFragments().size());
@@ -243,6 +306,25 @@ class LanceScannerFullTextSearchTest {
     } catch (Throwable error) {
       dataset.close();
       throw error;
+    }
+  }
+
+  private static Dataset writeFtsTestDataset(BufferAllocator allocator, VectorSchemaRoot root)
+      throws Exception {
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    try (ArrowStreamWriter writer = new ArrowStreamWriter(root, null, out)) {
+      writer.start();
+      writer.writeBatch();
+      writer.end();
+    }
+    try (ArrowStreamReader reader =
+        new ArrowStreamReader(new ByteArrayInputStream(out.toByteArray()), allocator)) {
+      return Dataset.write()
+          .allocator(allocator)
+          .reader(reader)
+          .uri("memory://")
+          .maxRowsPerFile(2)
+          .execute();
     }
   }
 

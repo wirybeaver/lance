@@ -1252,6 +1252,11 @@ impl Scanner {
                     return Ok(None);
                 };
 
+                // Compose flattened JSON leaves after each one maps its sub-documents to rows.
+                if index.index_version == lance_index::scalar::inverted::INVERTED_FLATTENED_JSON_VERSION as i32 {
+                    return Ok(None);
+                }
+
                 let (unindexed_fragments, overlay_plan) = futures::future::try_join(
                     self.dataset.unindexed_fragments(&index.name),
                     self.fts_overlay_plan(&column, document_granularity, target_fragments),
@@ -2510,6 +2515,13 @@ impl Scanner {
                 .await?
             {
                 Some(index) => {
+                    if index.index_version
+                        == lance_index::scalar::inverted::INVERTED_FLATTENED_JSON_VERSION as i32
+                    {
+                        return Err(Error::not_supported(format!(
+                            "combined_fields does not support flattened JSON column '{column}'"
+                        )));
+                    }
                     any_indexed = true;
                     self.dataset
                         .unindexed_fragments(&index.name)

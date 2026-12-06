@@ -3971,6 +3971,10 @@ class LanceDataset(pa.dataset.Dataset):
             ``[1, num_compute_cpus]``. If unset, Lance uses ``num_compute_cpus``
             workers unless ``LANCE_FTS_NUM_SHARDS`` is set. This parameter is
             only used for the current build and is not persisted with the index.
+        json_tokenizer_mode: str, default "single_document"
+            JSON inverted indices index one document per row by default. Select
+            ``"flattened_sub_docs"`` to match terms within the same array element
+            and query individual array positions.
         base_tokenizer: str, default "simple"
             This is for the ``INVERTED`` index. The base tokenizer to use. The
             value can be:

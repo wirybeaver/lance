@@ -7,6 +7,7 @@ use lance_core::Error;
 use lance_tokenizer::{BoxTokenStream, TextAnalyzer, Token, TokenStream};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::str::FromStr;
 
 /// Document type for full text search.
@@ -27,6 +28,19 @@ pub enum JsonTokenizerMode {
 }
 
 impl JsonTokenizerMode {
+    pub(crate) fn predicates(self, text: &str) -> impl Iterator<Item = &str> {
+        let mut escaped = false;
+        text.split(move |ch| {
+            if self == Self::FlattenedSubDocs && !escaped && ch == '\\' {
+                escaped = true;
+                return false;
+            }
+            let delimiter = !escaped && ch == ';';
+            escaped = false;
+            delimiter
+        })
+    }
+
     pub(crate) fn split_triplet(self, token: &str) -> Option<(&str, &str, &str)> {
         let path_end = match self {
             Self::SingleDocument => token.find(',')?,
@@ -381,7 +395,7 @@ fn flatten_triplet(
     let mut token_vec = Vec::new();
     let mut idx = 0;
 
-    for triple in text.split(';') {
+    for triple in mode.predicates(text) {
         let (field, v_type, value) = mode
             .split_triplet(triple)
             .ok_or_else(|| format!("Invalid triple format: {triple}"))?;
@@ -390,6 +404,22 @@ fn flatten_triplet(
             JsonTokenizerMode::FlattenedSubDocs => normalize_flattened_json_path(field)?,
         };
 
+        let value = if mode == JsonTokenizerMode::FlattenedSubDocs && value.contains('\\') {
+            let mut decoded = String::with_capacity(value.len());
+            let mut chars = value.chars().peekable();
+            while let Some(ch) = chars.next() {
+                if ch == '\\'
+                    && let Some(escaped) = chars.next_if(|c| matches!(c, ';' | '\\'))
+                {
+                    decoded.push(escaped);
+                } else {
+                    decoded.push(ch);
+                }
+            }
+            Cow::Owned(decoded)
+        } else {
+            Cow::Borrowed(value)
+        };
         for index_token in index_tokens {
             token_vec.push(Token {
                 offset_from: 0,
@@ -414,7 +444,7 @@ fn flatten_triplet(
                 idx += 1;
             }
             "str" => {
-                let mut tokens = tokenizer.token_stream(value);
+                let mut tokens = tokenizer.token_stream(value.as_ref());
                 while let Some(token) = tokens.next() {
                     token_vec.push(Token {
                         offset_from: 0,
@@ -442,10 +472,12 @@ fn normalize_flattened_json_path(path: &str) -> Result<(String, Vec<String>), St
     while let Some(ch) = chars.next() {
         if ch == '\\' {
             // Keep the stored spelling and skip bracket parsing for a literal '['.
-            let Some(escaped @ ('.' | '\\' | '[' | ']' | ',' | 'e')) = chars.next() else {
+            let Some(escaped @ ('.' | '\\' | '[' | ']' | ',' | 'e' | ';')) = chars.next() else {
                 return Err(format!("invalid escape in JSON path {path:?}"));
             };
-            normalized.push('\\');
+            if escaped != ';' {
+                normalized.push('\\');
+            }
             normalized.push(escaped);
             continue;
         }

@@ -1975,6 +1975,20 @@ impl PartitionDocuments {
         }
     }
 
+    pub(super) async fn json_node_columns(&self) -> Result<(UInt32Array, UInt32Array)> {
+        let node = doc_index_storage_column(0);
+        let parent = doc_index_storage_column(1);
+        let batch = self
+            .reader()
+            .await?
+            .read_range(0..self.num_docs, Some(&[&node, &parent]))
+            .await?;
+        Ok((
+            required_u32_column(&batch, &node, &self.path)?.clone(),
+            required_u32_column(&batch, &parent, &self.path)?.clone(),
+        ))
+    }
+
     /// Resolve final global top-k DocIds to current row addresses.
     pub(crate) async fn resolve_addresses(&self, doc_ids: &[DocId]) -> Result<Vec<u64>> {
         if doc_ids.is_empty() {
