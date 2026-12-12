@@ -26,6 +26,28 @@ pub enum JsonTokenizerMode {
     FlattenedSubDocs,
 }
 
+impl JsonTokenizerMode {
+    pub(crate) fn split_triplet(self, token: &str) -> Option<(&str, &str, &str)> {
+        let path_end = match self {
+            Self::SingleDocument => token.find(',')?,
+            Self::FlattenedSubDocs => {
+                let mut bytes = token.bytes().enumerate();
+                loop {
+                    match bytes.next()? {
+                        (offset, b',') => break offset,
+                        (_, b'\\') => {
+                            bytes.next()?;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        };
+        let (value_type, value) = token[path_end + 1..].split_once(',')?;
+        Some((&token[..path_end], value_type, value))
+    }
+}
+
 impl AsRef<str> for JsonTokenizerMode {
     fn as_ref(&self) -> &str {
         match self {
@@ -131,6 +153,18 @@ pub trait LanceTokenizer: Send + Sync + std::fmt::Debug {
             tokens.push(token.clone());
         }
         Ok(vec![tokens])
+    }
+    /// Token streams with row-local node and parent IDs for flattened JSON.
+    fn documents_with_parents(&mut self, text: &str) -> lance_core::Result<Vec<JsonDocumentNode>> {
+        Ok(self
+            .token_streams_for_doc(text)?
+            .into_iter()
+            .map(|tokens| JsonDocumentNode {
+                id: 0,
+                parent: 0,
+                tokens,
+            })
+            .collect())
     }
     /// Clone the tokenizer.
     fn box_clone(&self) -> Box<dyn LanceTokenizer>;
@@ -242,7 +276,6 @@ impl LanceTokenizer for TextTokenizer {
 pub struct JsonTokenizer {
     tokenizer: TextAnalyzer,
     mode: JsonTokenizerMode,
-    disable_cross_array_unnest: bool,
 }
 
 impl JsonTokenizer {
@@ -250,7 +283,6 @@ impl JsonTokenizer {
         Self {
             tokenizer,
             mode: JsonTokenizerMode::SingleDocument,
-            disable_cross_array_unnest: false,
         }
     }
 
@@ -259,25 +291,12 @@ impl JsonTokenizer {
         self.mode = mode;
         self
     }
-
-    #[cfg(test)]
-    pub(crate) fn with_disable_cross_array_unnest(
-        mut self,
-        disable_cross_array_unnest: bool,
-    ) -> Self {
-        self.disable_cross_array_unnest = disable_cross_array_unnest;
-        self
-    }
 }
 
 impl std::fmt::Debug for JsonTokenizer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("JsonTokenizer")
             .field("mode", &self.mode)
-            .field(
-                "disable_cross_array_unnest",
-                &self.disable_cross_array_unnest,
-            )
             .finish()
     }
 }
@@ -308,6 +327,14 @@ impl LanceTokenizer for JsonTokenizer {
     }
 
     fn token_streams_for_doc(&mut self, text: &str) -> lance_core::Result<Vec<Vec<Token>>> {
+        Ok(self
+            .documents_with_parents(text)?
+            .into_iter()
+            .map(|node| node.tokens)
+            .collect())
+    }
+
+    fn documents_with_parents(&mut self, text: &str) -> lance_core::Result<Vec<JsonDocumentNode>> {
         let value: Value = serde_json::from_slice(text.as_bytes()).map_err(|err| {
             Error::invalid_input(format!(
                 "failed to parse JSON document for FTS indexing: {err}"
@@ -319,13 +346,17 @@ impl LanceTokenizer for JsonTokenizer {
                 let mut tokens = Vec::new();
                 let mut position = 0;
                 flatten_json(&value, "", &mut tokens, &mut position, &mut self.tokenizer);
-                Ok(vec![tokens])
+                Ok(vec![JsonDocumentNode {
+                    id: 0,
+                    parent: 0,
+                    tokens,
+                }])
             }
-            JsonTokenizerMode::FlattenedSubDocs => Ok(JsonFlattener {
+            JsonTokenizerMode::FlattenedSubDocs => JsonFlattener {
                 tokenizer: &mut self.tokenizer,
-                disable_cross_array_unnest: self.disable_cross_array_unnest,
+                nodes: vec![JsonDocumentNode::default()],
             }
-            .tokenize(&value)),
+            .tokenize(&value),
         }
     }
 
@@ -351,13 +382,9 @@ fn flatten_triplet(
     let mut idx = 0;
 
     for triple in text.split(';') {
-        let parts: Vec<&str> = triple.splitn(3, ',').collect();
-        if parts.len() != 3 {
-            return Err(format!("Invalid triple format: {}", triple));
-        }
-        let field = parts[0];
-        let v_type = parts[1];
-        let value = parts[2];
+        let (field, v_type, value) = mode
+            .split_triplet(triple)
+            .ok_or_else(|| format!("Invalid triple format: {triple}"))?;
         let (field, index_tokens) = match mode {
             JsonTokenizerMode::SingleDocument => (field.to_string(), Vec::new()),
             JsonTokenizerMode::FlattenedSubDocs => normalize_flattened_json_path(field)?,
@@ -413,6 +440,15 @@ fn normalize_flattened_json_path(path: &str) -> Result<(String, Vec<String>), St
     let mut chars = path.chars();
 
     while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            // Keep the stored spelling and skip bracket parsing for a literal '['.
+            let Some(escaped @ ('.' | '\\' | '[' | ']' | ',' | 'e')) = chars.next() else {
+                return Err(format!("invalid escape in JSON path {path:?}"));
+            };
+            normalized.push('\\');
+            normalized.push(escaped);
+            continue;
+        }
         if ch != '[' {
             normalized.push(ch);
             continue;
@@ -444,7 +480,7 @@ fn normalize_flattened_json_path(path: &str) -> Result<(String, Vec<String>), St
                 format!("array index {array_index:?} in JSON path {path:?} does not fit in usize")
             })?;
             // Canonicalize leading zeros so equivalent indexes produce the same token.
-            index_tokens.push(format!("{normalized}$idx,number,{index}"));
+            index_tokens.push(format!("{normalized}$idx,ordinal,{index}"));
         }
         normalized.push('.');
     }
@@ -509,139 +545,84 @@ fn flatten_json(
     }
 }
 
-struct FlattenedJsonSubDocs {
-    sub_docs: Vec<Vec<String>>,
-    has_array: bool,
+/// A posting document and its immediate parent within one JSON row.
+#[derive(Default)]
+pub struct JsonDocumentNode {
+    pub id: u32,
+    pub parent: u32,
+    pub tokens: Vec<Token>,
 }
 
 struct JsonFlattener<'a> {
     tokenizer: &'a mut TextAnalyzer,
-    disable_cross_array_unnest: bool,
+    nodes: Vec<JsonDocumentNode>,
 }
 
 impl JsonFlattener<'_> {
-    fn tokenize(&mut self, value: &Value) -> Vec<Vec<Token>> {
-        self.flatten(value, "")
-            .sub_docs
-            .into_iter()
-            .map(|sub_doc| {
-                sub_doc
-                    .into_iter()
-                    .enumerate()
-                    .map(|(position, text)| Token {
-                        offset_from: 0,
-                        offset_to: 0,
-                        position,
-                        text,
-                        position_length: 1,
-                    })
-                    .collect()
-            })
-            .collect()
+    fn tokenize(mut self, value: &Value) -> lance_core::Result<Vec<JsonDocumentNode>> {
+        self.visit(0, "", value)?;
+        if self.nodes[0].tokens.is_empty() {
+            self.nodes.remove(0);
+        }
+        Ok(self.nodes)
     }
 
-    fn flatten(&mut self, value: &Value, prefix: &str) -> FlattenedJsonSubDocs {
+    fn visit(&mut self, node: u32, path: &str, value: &Value) -> lance_core::Result<()> {
         match value {
-            Value::Object(map) => {
-                let mut scalar_terms = Vec::new();
-                let mut array_groups = Vec::new();
-                for (key, child) in map {
-                    let child_prefix = if prefix.is_empty() {
-                        key.clone()
-                    } else {
-                        format!("{prefix}.{key}")
-                    };
-                    let child = self.flatten(child, &child_prefix);
-                    if child.has_array {
-                        if !child.sub_docs.is_empty() {
-                            array_groups.push(child.sub_docs);
-                        }
-                    } else {
-                        scalar_terms.extend(child.sub_docs.into_iter().flatten());
-                    }
-                }
-                if array_groups.is_empty() {
-                    return FlattenedJsonSubDocs {
-                        sub_docs: if scalar_terms.is_empty() {
-                            Vec::new()
-                        } else {
-                            vec![scalar_terms]
-                        },
-                        has_array: false,
-                    };
-                }
-                let mut sub_docs = Vec::new();
-                if self.disable_cross_array_unnest || array_groups.len() == 1 {
-                    sub_docs.extend(array_groups.into_iter().flatten());
-                } else {
-                    cross_join_json_sub_docs(&array_groups, &mut Vec::new(), &mut sub_docs);
-                }
-                for sub_doc in &mut sub_docs {
-                    sub_doc.extend(scalar_terms.iter().cloned());
-                }
-                FlattenedJsonSubDocs {
-                    sub_docs,
-                    has_array: true,
+            Value::Object(fields) => {
+                for (key, value) in fields {
+                    self.visit(node, &json_field_path(path, key), value)?;
                 }
             }
             Value::Array(values) => {
-                let mut sub_docs = Vec::new();
-                let child_prefix = format!("{prefix}.");
-                for (array_index, child) in values.iter().enumerate() {
-                    let mut child = self.flatten(child, &child_prefix);
-                    for sub_doc in &mut child.sub_docs {
-                        sub_doc.push(format!("{prefix}$idx,number,{array_index}"));
-                    }
-                    sub_docs.extend(child.sub_docs);
-                }
-                FlattenedJsonSubDocs {
-                    sub_docs,
-                    has_array: true,
+                let element_path = format!("{path}.");
+                for (index, value) in values.iter().enumerate() {
+                    let id = u32::try_from(self.nodes.len()).map_err(|_| {
+                        Error::invalid_input(format!(
+                            "JSON node ID {} exceeds the uint32 format limit",
+                            self.nodes.len()
+                        ))
+                    })?;
+                    self.nodes.push(JsonDocumentNode {
+                        id,
+                        parent: node,
+                        tokens: vec![Token {
+                            text: format!("{path}$idx,ordinal,{index}"),
+                            position: 0,
+                            position_length: 1,
+                            offset_from: 0,
+                            offset_to: 0,
+                        }],
+                    });
+                    self.visit(id, &element_path, value)?;
                 }
             }
-            _ => {
-                let terms = match value {
-                    Value::String(text) => {
-                        let mut terms = Vec::new();
-                        let mut stream = self.tokenizer.token_stream(text);
-                        while let Some(token) = stream.next() {
-                            terms.push(format!("{prefix},str,{}", token.text));
-                        }
-                        terms
-                    }
-                    Value::Null => vec![format!("{prefix},null,null")],
-                    Value::Bool(value) => vec![format!("{prefix},bool,{value}")],
-                    Value::Number(value) => vec![format!("{prefix},number,{value}")],
-                    _ => unreachable!(),
-                };
-                FlattenedJsonSubDocs {
-                    sub_docs: if terms.is_empty() {
-                        Vec::new()
-                    } else {
-                        vec![terms]
-                    },
-                    has_array: false,
-                }
+            scalar => {
+                let tokens = &mut self.nodes[node as usize].tokens;
+                let mut position = tokens.len();
+                flatten_json(scalar, path, tokens, &mut position, self.tokenizer);
             }
         }
+        Ok(())
     }
 }
 
-fn cross_join_json_sub_docs(
-    groups: &[Vec<Vec<String>>],
-    current: &mut Vec<String>,
-    results: &mut Vec<Vec<String>>,
-) {
-    let Some((group, remaining)) = groups.split_first() else {
-        results.push(current.clone());
-        return;
-    };
-    for child in group {
-        let old_len = current.len();
-        current.extend(child.iter().cloned());
-        cross_join_json_sub_docs(remaining, current, results);
-        current.truncate(old_len);
+fn json_field_path(prefix: &str, key: &str) -> String {
+    let mut path = String::with_capacity(prefix.len() + key.len() + 1);
+    path.push_str(prefix);
+    if !prefix.is_empty() {
+        path.push('.');
     }
+    if key.is_empty() {
+        path.push_str(r"\e");
+    }
+    for ch in key.chars() {
+        if matches!(ch, '.' | '\\' | '[' | ']' | ',') {
+            path.push('\\');
+        }
+        path.push(ch);
+    }
+    path
 }
 
 struct OwnedTokenStream {
@@ -813,12 +794,13 @@ mod tests {
     #[case::exact(
         "foo[00].bar[01],str,y",
         &[
-            "foo$idx,number,0",
-            "foo..bar$idx,number,1",
+            "foo$idx,ordinal,0",
+            "foo..bar$idx,ordinal,1",
             "foo..bar.,str,y",
         ]
     )]
     #[case::wildcard("foo[*].bar[*],str,y", &["foo..bar.,str,y"])]
+    #[case::literal_field_then_array(r"a\.b\[0\][1],number,1", &[r"a\.b\[0\]$idx,ordinal,1", r"a\.b\[0\].,number,1"])]
     fn test_flattened_json_search_paths(#[case] query: &str, #[case] expected_tokens: &[&str]) {
         let mut tokenizer: Box<dyn LanceTokenizer> = Box::new(
             JsonTokenizer::new(TextAnalyzer::builder(SimpleTokenizer::default()).build())
@@ -877,11 +859,11 @@ mod tests {
     fn test_flattened_json_preserves_nested_array_paths() {
         assert_sub_docs(
             r#"{"foo":[{"bar":["x","y"]},{"bar":"z"}]}"#,
-            false,
             &[
-                "foo$idx,number,0;foo..bar$idx,number,0;foo..bar.,str,x",
-                "foo$idx,number,0;foo..bar$idx,number,1;foo..bar.,str,y",
-                "foo$idx,number,1;foo..bar,str,z",
+                "foo$idx,ordinal,0",
+                "foo..bar$idx,ordinal,0;foo..bar.,str,x",
+                "foo..bar$idx,ordinal,1;foo..bar.,str,y",
+                "foo$idx,ordinal,1;foo..bar,str,z",
             ],
         );
     }
@@ -890,40 +872,12 @@ mod tests {
     fn test_flattened_json_empty_and_null_values() {
         assert_sub_docs(
             r#"{"empty_array":[],"empty_object":{},"array":[null],"object":{"null":null}}"#,
-            false,
-            &["array$idx,number,0;array.,null,null;object.null,null,null"],
+            &[
+                "array$idx,ordinal,0;array.,null,null",
+                "object.null,null,null",
+            ],
         );
-        assert_sub_docs(r#"{"empty_array":[],"empty_object":{}}"#, false, &[]);
-    }
-
-    #[rstest]
-    #[case::cartesian_product(
-        false,
-        &[
-            "a$idx,number,0;a.,str,x;b$idx,number,0;b.,str,u;c,number,1",
-            "a$idx,number,0;a.,str,x;b$idx,number,1;b.,str,v;c,number,1",
-            "a$idx,number,1;a.,str,y;b$idx,number,0;b.,str,u;c,number,1",
-            "a$idx,number,1;a.,str,y;b$idx,number,1;b.,str,v;c,number,1",
-        ],
-    )]
-    #[case::independent_siblings(
-        true,
-        &[
-            "a$idx,number,0;a.,str,x;c,number,1",
-            "a$idx,number,1;a.,str,y;c,number,1",
-            "b$idx,number,0;b.,str,u;c,number,1",
-            "b$idx,number,1;b.,str,v;c,number,1",
-        ],
-    )]
-    fn test_sibling_array_expansion(
-        #[case] disable_cross_array_unnest: bool,
-        #[case] expected_sub_docs: &[&str],
-    ) {
-        assert_sub_docs(
-            r#"{"a":["x","y"],"b":["u","v"],"c":1}"#,
-            disable_cross_array_unnest,
-            expected_sub_docs,
-        );
+        assert_sub_docs(r#"{"empty_array":[],"empty_object":{}}"#, &[]);
     }
 
     fn assert_token(token: &Token, position: usize, text: &str) {
@@ -938,11 +892,27 @@ mod tests {
         );
     }
 
-    fn assert_sub_docs(json: &str, disable_cross_array_unnest: bool, expected: &[&str]) {
+    #[test]
+    fn test_array_ordinal_and_numeric_field_have_distinct_tokens() {
+        assert_sub_docs(r#"{"a":[0]}"#, &["a$idx,ordinal,0;a.,number,0"]);
+        assert_sub_docs(r#"{"a$idx":0}"#, &["a$idx,number,0"]);
+    }
+
+    #[test]
+    fn test_flattened_paths_distinguish_literal_and_structural_steps() {
+        assert_sub_docs(
+            r#"{"a":[{"b":1}], "a..b":1, "a,str,x":1, "":{"[0]":2}, "\\e":3}"#,
+            &[
+                r"a$idx,ordinal,0;a..b,number,1",
+                r"a\.\.b,number,1;a\,str\,x,number,1;\e.\[0\],number,2;\\e,number,3",
+            ],
+        );
+    }
+
+    fn assert_sub_docs(json: &str, expected: &[&str]) {
         let mut actual =
             JsonTokenizer::new(TextAnalyzer::builder(SimpleTokenizer::default()).build())
                 .with_mode(JsonTokenizerMode::FlattenedSubDocs)
-                .with_disable_cross_array_unnest(disable_cross_array_unnest)
                 .token_streams_for_doc(json)
                 .unwrap()
                 .into_iter()

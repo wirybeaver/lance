@@ -22,6 +22,8 @@ pub const INVERTED_INDEX_VERSION_V3: u32 = 3;
 /// A freshly trained segment stores physical row addresses (`_rowaddr`-domain
 /// values) in `docs.lance`'s identity column instead of row ids.
 pub const INVERTED_ROW_ADDR_DOMAIN_VERSION: u32 = 4;
+/// Row-address segments whose postings refer to flattened JSON sub-documents.
+pub const INVERTED_FLATTENED_JSON_VERSION: u32 = 5;
 pub const TOKENS_FILE: &str = "tokens.lance";
 pub const INVERT_LIST_FILE: &str = "invert.lance";
 pub const DOCS_FILE: &str = "docs.lance";

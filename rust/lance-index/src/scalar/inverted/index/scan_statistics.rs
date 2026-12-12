@@ -16,6 +16,7 @@ pub struct InvertedScanSummary {
 }
 
 struct ScanMetadata {
+    flattened_json: bool,
     partitions: Vec<u64>,
     token_format: TokenSetFormat,
 }
@@ -28,7 +29,7 @@ async fn read_scan_metadata(store: &dyn IndexStore) -> Result<ScanMetadata> {
             Error::corrupt_file_named(METADATA_FILE, format!("missing FTS {key} metadata"))
         })
     };
-    let _: InvertedIndexParams = serde_json::from_str(required("params")?)?;
+    let params: InvertedIndexParams = serde_json::from_str(required("params")?)?;
     let partitions: Vec<u64> = serde_json::from_str(required("partitions")?)?;
     let token_format = metadata
         .get(TOKEN_SET_FORMAT_KEY)
@@ -44,6 +45,7 @@ async fn read_scan_metadata(store: &dyn IndexStore) -> Result<ScanMetadata> {
         ));
     }
     Ok(ScanMetadata {
+        flattened_json: params.json_tokenizer_mode == Some(JsonTokenizerMode::FlattenedSubDocs),
         partitions,
         token_format,
     })
@@ -148,7 +150,7 @@ pub async fn read_inverted_scan_summary(store: &dyn IndexStore) -> Result<Invert
     }
     Ok(InvertedScanSummary {
         document_granularity: rank.map(|rank| {
-            if rank == 0 {
+            if rank == 0 || metadata.flattened_json {
                 DocumentGranularity::Row
             } else {
                 DocumentGranularity::ListElement

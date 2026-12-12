@@ -509,13 +509,14 @@ impl InvertedIndexPlugin {
         fragment_ids: Option<Vec<u32>>,
         progress: Arc<dyn IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
+        let index_version = Self::write_version(&params, true);
         Self::train_inverted_index_at_version(
             data,
             index_store,
             params,
             fragment_ids,
             progress,
-            INVERTED_ROW_ADDR_DOMAIN_VERSION,
+            index_version,
         )
         .await
     }
@@ -527,9 +528,7 @@ impl InvertedIndexPlugin {
     /// document identity column follows from it through
     /// [`Self::identity_column_for_version`], so a segment can never be
     /// labelled one way and written the other. `index_version` must be one
-    /// this build writes for `params` -- either
-    /// [`INVERTED_ROW_ADDR_DOMAIN_VERSION`] or the pre-migration
-    /// [`Self::legacy_index_version`] for them.
+    /// a version returned by [`Self::write_version`] for these parameters.
     pub async fn train_inverted_index_at_version(
         data: SendableRecordBatchStream,
         index_store: &dyn IndexStore,
@@ -550,11 +549,12 @@ impl InvertedIndexPlugin {
         });
 
         params.validate_format_version()?;
-        let legacy_version = Self::legacy_index_version(&params);
-        if index_version != INVERTED_ROW_ADDR_DOMAIN_VERSION && index_version != legacy_version {
+        let legacy_version = Self::write_version(&params, false);
+        let current_version = Self::write_version(&params, true);
+        if index_version != current_version && index_version != legacy_version {
             return Err(Error::invalid_input(format!(
                 "cannot train an FTS segment at index_version {index_version}: this build \
-                 writes {INVERTED_ROW_ADDR_DOMAIN_VERSION} (the row-address domain) or \
+                 writes {current_version} (the row-address domain) or \
                  {legacy_version} (the pre-migration version for these parameters)"
             )));
         }
@@ -569,6 +569,19 @@ impl InvertedIndexPlugin {
             index_version,
             files,
         })
+    }
+
+    /// Select the manifest version independently of the posting codec.
+    pub fn write_version(params: &InvertedIndexParams, stable_row_ids: bool) -> u32 {
+        if params.json_tokenizer_mode
+            == Some(document_tokenizer::JsonTokenizerMode::FlattenedSubDocs)
+        {
+            INVERTED_FLATTENED_JSON_VERSION
+        } else if stable_row_ids {
+            INVERTED_ROW_ADDR_DOMAIN_VERSION
+        } else {
+            Self::legacy_index_version(params)
+        }
     }
 
     /// The column a segment committed at `index_version` stores its document
@@ -629,8 +642,8 @@ struct InvertedIndexTrainingRequest {
 impl InvertedIndexTrainingRequest {
     pub fn new(parameters: InvertedIndexParams) -> Self {
         Self {
+            index_version: InvertedIndexPlugin::write_version(&parameters, true),
             parameters,
-            index_version: INVERTED_ROW_ADDR_DOMAIN_VERSION,
             criteria: TrainingCriteria::new(TrainingOrdering::None).with_row_addr(),
         }
     }
@@ -643,11 +656,7 @@ impl TrainingRequest for InvertedIndexTrainingRequest {
         // pre-migration format an older reader still understands -- and
         // naming the version here, before training, is what makes it write
         // that format's `ROW_ID` column too.
-        self.index_version = if stable_row_ids {
-            INVERTED_ROW_ADDR_DOMAIN_VERSION
-        } else {
-            InvertedIndexPlugin::legacy_index_version(&self.parameters)
-        };
+        self.index_version = InvertedIndexPlugin::write_version(&self.parameters, stable_row_ids);
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
