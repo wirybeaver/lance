@@ -1869,7 +1869,7 @@ async fn test_fuzzy_candidate_merge_stays_bounded_across_partitions() {
     let params = FtsSearchParams::new().with_fuzziness(Some(1));
     let limit = 2;
     let mut candidates = BTreeSet::new();
-    let automaton = FuzzyAutomaton::new("alphx", &DocType::Text, &params).unwrap();
+    let automaton = FuzzyAutomaton::new("alphx", &DocType::Text, None, &params).unwrap();
 
     index
         .collect_fuzzy_candidates_with_automaton(&automaton, limit, &mut candidates)

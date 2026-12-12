@@ -3,6 +3,8 @@
 
 use super::partition::FuzzyAutomaton;
 use super::*;
+use crate::scalar::inverted::collapse_scored_rows;
+use crate::scalar::inverted::json_match::JsonMatch;
 
 const LANCE_FTS_REUSE_PREPARED_SCORER_ENV: &str = "LANCE_FTS_REUSE_PREPARED_SCORER";
 
@@ -76,7 +78,11 @@ pub(in crate::scalar::inverted) fn expand_fuzzy_vocabulary<'a>(
             }
             if indices.len() != 0 {
                 for source in sources {
-                    let automaton = FuzzyAutomaton::new(source, tokens.token_type(), params)?;
+                    let mode = indices
+                        .clone()
+                        .next()
+                        .and_then(|idx| idx.params().json_tokenizer_mode);
+                    let automaton = FuzzyAutomaton::new(source, tokens.token_type(), mode, params)?;
                     for index in indices.clone() {
                         index.collect_fuzzy_candidates_with_automaton(
                             &automaton,
@@ -737,6 +743,62 @@ impl InvertedIndex {
         .await
     }
 
+    /// Score matching nodes, then project through the shared array ancestors.
+    async fn search_json_parents(
+        &self,
+        tokens: &Tokens,
+        operator: Operator,
+        mask: &RowAddrMask,
+        metrics: &dyn MetricsCollector,
+        scorer: &MemBM25Scorer,
+    ) -> Result<Vec<(u64, f32)>> {
+        let mut hits = JsonMatch::new(tokens, operator)?;
+        for partition in &self.partitions {
+            let PartitionDocumentStore::Modern(documents) = &partition.docs else {
+                return Err(Error::index(
+                    "flattened JSON requires modern posting documents",
+                ));
+            };
+            if documents.len() == 0 {
+                continue;
+            }
+            let (nodes, parents) = documents.json_node_columns().await?;
+            let addresses = documents.address_projection().await?;
+            let lengths = documents.lengths().await?;
+            for i in 0..nodes.len() {
+                if let Some(row) = addresses.address(DocId::new(i as u32))
+                    && mask.selected(row)
+                {
+                    hits.add_node(row, nodes.value(i), parents.value(i));
+                }
+            }
+            for (i, term) in tokens.into_iter().enumerate() {
+                let Some(term_id) = partition.tokens.get(term) else {
+                    continue;
+                };
+                let posting = partition
+                    .inverted_list
+                    .posting_list(term_id, false, metrics)
+                    .await?;
+                let weight = scorer.query_weight(term);
+                for (doc, freq, _) in posting.iter() {
+                    let id = DocId::new(doc as u32);
+                    if let Some(row) = addresses.address(id)
+                        && mask.selected(row)
+                    {
+                        hits.add_hit(
+                            i,
+                            row,
+                            nodes.value(doc as usize),
+                            weight * scorer.doc_weight(freq, lengths.scoring(id)),
+                        );
+                    }
+                }
+            }
+        }
+        hits.finish()
+    }
+
     // This is the boundary between query preparation and final document search;
     // each argument is an independent prepared input consumed by both legacy and
     // modern implementations.
@@ -765,22 +827,66 @@ impl InvertedIndex {
             || *LANCE_FTS_REUSE_PREPARED_SCORER_ENABLED,
         );
 
-        let limit = params.limit.unwrap_or(usize::MAX);
-        if limit == 0 {
+        let requested_limit = params.limit.unwrap_or(usize::MAX);
+        if requested_limit == 0 {
             return Ok(Vec::new());
         }
+        let should_deduplicate_rows =
+            self.params.json_tokenizer_mode == Some(JsonTokenizerMode::FlattenedSubDocs);
+        // A single positional value can use the normal conjunction fast path when its
+        // ordinal and value are at the same array level and all original groups survived.
+        let operator = match tokens.json_predicates() {
+            [predicate]
+                if predicate.ordinals.start == 0
+                    && predicate.values.len() == 1
+                    && predicate.values.end as usize == tokens.len()
+                    && (0..tokens.len()).all(|i| tokens.term_group(i) == i as u32) =>
+            {
+                Operator::And
+            }
+            _ => operator,
+        };
+        if should_deduplicate_rows
+            && params.phrase_slop.is_none()
+            && JsonMatch::needs_parent_join(&tokens, operator)?
+        {
+            let mask = self.restrict_mask(prefilter.mask());
+            let hits = self
+                .search_json_parents(&tokens, operator, &mask, metrics.as_ref(), scorer)
+                .await?;
+            return Ok(collapse_scored_rows(
+                hits.into_iter()
+                    .filter(|(_, s)| initial_score_floor.is_none_or(|floor| *s > floor)),
+                requested_limit,
+            )
+            .into_iter()
+            .map(|(row, score)| ScoredDoc::new(row, score))
+            .collect());
+        }
+        let search_limit = if should_deduplicate_rows {
+            usize::MAX
+        } else {
+            requested_limit
+        };
+        let search_params = if should_deduplicate_rows {
+            let mut params = params.as_ref().clone();
+            params.limit = None;
+            Arc::new(params)
+        } else {
+            params.clone()
+        };
         let mask = self.restrict_mask(prefilter.mask());
-        if self.is_legacy() {
+        let documents = if self.is_legacy() {
             let (row_ids, scores) = self
                 .bm25_search_legacy(
                     tokens,
-                    params,
+                    search_params,
                     operator,
                     mask,
                     metrics,
                     scorer,
                     impact_scorer,
-                    limit,
+                    search_limit,
                 )
                 .await?;
             Ok(row_ids
@@ -791,16 +897,29 @@ impl InvertedIndex {
         } else {
             self.bm25_search_modern(ModernSearchRequest {
                 tokens,
-                params,
+                params: search_params,
                 operator,
                 mask,
                 metrics,
                 impact_scorer,
-                limit,
+                limit: search_limit,
                 initial_score_floor,
                 term_ids,
             })
             .await
+        }?;
+        if should_deduplicate_rows {
+            Ok(collapse_scored_rows(
+                documents
+                    .into_iter()
+                    .map(|document| (document.row_id, document.score.0)),
+                requested_limit,
+            )
+            .into_iter()
+            .map(|(row_id, score)| ScoredDoc::new(row_id, score))
+            .collect())
+        } else {
+            Ok(documents)
         }
     }
 
@@ -1337,7 +1456,6 @@ impl InvertedIndex {
         Ok(resolved_documents)
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

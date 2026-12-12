@@ -3024,6 +3024,7 @@ impl Dataset {
                         "split_on_numerics",
                         "preserve_original",
                         "index_operators",
+                        "json_tokenizer_mode",
                         "memory_limit",
                         "num_workers",
                         "format_version",
@@ -3056,6 +3057,12 @@ impl Dataset {
                         params = params
                             .block_size(block_size.extract()?)
                             .map_err(|e| PyValueError::new_err(e.to_string()))?;
+                    }
+                    if let Some(mode) = kwargs.get_item("json_tokenizer_mode")? {
+                        let mode: String = mode.extract()?;
+                        params = params.json_tokenizer_mode(mode.parse().map_err(
+                            |err: lance_core::Error| PyValueError::new_err(err.to_string()),
+                        )?);
                     }
                     if let Some(memory_limit) = kwargs.get_item("memory_limit")? {
                         params = params.memory_limit_mb(memory_limit.extract()?);

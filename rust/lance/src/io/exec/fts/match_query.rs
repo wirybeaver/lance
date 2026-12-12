@@ -730,12 +730,13 @@ impl ExecutionPlan for MatchQueryExec {
             )))?;
             let mut tokenizer = tokenizer_for_match_query(first_index, query.fuzziness);
             let tokens = try_collect_query_tokens(&query.terms, &mut tokenizer)?;
+            let operator = query.operator;
             record_tokenized_query(&tokenized_query, &tokens);
             let prepared = if let Some(prepared_query) = preset_prepared_query {
                 Arc::new(PreparedMatch {
                     query: prepared_query,
                     params: Arc::new(params),
-                    operator: query.operator,
+                    operator,
                 })
             } else {
                 let (base_scorer, shared_prepared) = match (preset_base_scorer, shared_scorer) {
@@ -750,7 +751,7 @@ impl ExecutionPlan for MatchQueryExec {
                     Arc::new(PreparedMatch {
                         query: prepared_query,
                         params: Arc::new(params),
-                        operator: query.operator,
+                        operator,
                     })
                 } else {
                     if base_scorer.is_some() && scorer_only_fuzzy && !scorer_override_covers_all {
@@ -766,7 +767,7 @@ impl ExecutionPlan for MatchQueryExec {
                             &indices,
                             tokens,
                             params,
-                            query.operator,
+                            operator,
                             metrics.as_ref(),
                             base_scorer,
                         )

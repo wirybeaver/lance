@@ -17,7 +17,7 @@ use crate::{
         bloomfilter::BloomFilterIndexPlugin,
         btree::{BTREE_ROW_ADDR_DOMAIN_VERSION, BTreeIndexPlugin},
         fmindex::FMIndexPlugin,
-        inverted::{INVERTED_ROW_ADDR_DOMAIN_VERSION, InvertedIndexPlugin},
+        inverted::{INVERTED_FLATTENED_JSON_VERSION, InvertedIndexPlugin},
         json::{JSON_ROW_ADDR_DOMAIN_VERSION, JsonIndexPlugin},
         label_list::{LABEL_LIST_ROW_ADDR_DOMAIN_VERSION, LabelListIndexPlugin},
         list_element::{LIST_ELEMENT_INDEX_VERSION, ListElementIndexPlugin},
@@ -67,7 +67,7 @@ const BUILTIN_SCALAR_INDICES: &[BuiltinScalarIndex] = &[
     BuiltinScalarIndex::new::<pb::BloomFilterIndexDetails>("bloomfilter", 0),
     BuiltinScalarIndex::new::<pbold::InvertedIndexDetails>(
         "inverted",
-        INVERTED_ROW_ADDR_DOMAIN_VERSION,
+        INVERTED_FLATTENED_JSON_VERSION,
     ),
     BuiltinScalarIndex::new::<pb::JsonIndexDetails>("json", JSON_ROW_ADDR_DOMAIN_VERSION),
     BuiltinScalarIndex::new::<pb::ListElementIndexDetails>(

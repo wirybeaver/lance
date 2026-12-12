@@ -13,6 +13,7 @@ mod impact;
 mod index;
 mod iter;
 pub mod json;
+pub mod json_match;
 /// Brute-force scoring reference for tests and benches. Never built normally; see
 /// the module docs for the gating.
 #[cfg(any(test, feature = "test-oracle"))]
@@ -59,6 +60,32 @@ pub use scorer::{CombinedFieldsBM25Scorer, MemBM25Scorer, Scorer};
 pub use tokenizer::*;
 
 use crate::scalar::inverted::query::{FtsSearchParams, Operator, Tokens, uses_fuzzy_expansion};
+
+pub(crate) fn collapse_scored_rows(
+    rows: impl IntoIterator<Item = (u64, f32)>,
+    limit: usize,
+) -> Vec<(u64, f32)> {
+    let mut scores_by_row_id = HashMap::new();
+    for (row_id, score) in rows {
+        scores_by_row_id
+            .entry(row_id)
+            .and_modify(|existing| {
+                if score > *existing {
+                    *existing = score;
+                }
+            })
+            .or_insert(score);
+    }
+
+    let mut rows = scores_by_row_id.into_iter().collect::<Vec<_>>();
+    rows.sort_unstable_by(|(left_id, left_score), (right_id, right_score)| {
+        right_score
+            .total_cmp(left_score)
+            .then_with(|| left_id.cmp(right_id))
+    });
+    rows.truncate(limit);
+    rows
+}
 
 /// Canonical token vocabulary and BM25 statistics for one indexed query leaf.
 ///
@@ -110,7 +137,7 @@ impl PreparedBm25Query {
     ///     (0..tokens.len()).map(|i| tokens.position(i)).collect(),
     ///     (0..tokens.len()).map(|i| tokens.term_group(i)).collect(),
     ///     tokens.token_type().clone(),
-    /// )?;
+    /// )?.with_json_predicates(tokens.json_predicates().to_vec());
     /// let scorer = prepared.scorer();
     /// Ok(PreparedBm25Query::from_parts(
     ///     Arc::new(decoded),
@@ -493,8 +520,7 @@ use super::IndexStore;
 pub struct InvertedIndexPlugin;
 
 impl InvertedIndexPlugin {
-    /// Train a segment in the row-address domain, at
-    /// [`INVERTED_ROW_ADDR_DOMAIN_VERSION`].
+    /// Train a segment in the row-address domain at the version required by its tokenizer.
     ///
     /// The training data must carry [`ROW_ADDR`], which is also the column the
     /// segment stores its document identities under. A caller on a dataset
@@ -750,7 +776,7 @@ impl ScalarIndexPlugin for InvertedIndexPlugin {
     }
 
     fn version(&self) -> u32 {
-        INVERTED_ROW_ADDR_DOMAIN_VERSION
+        INVERTED_FLATTENED_JSON_VERSION
     }
 
     fn new_query_parser(
@@ -961,6 +987,14 @@ mod tests {
     use rstest::rstest;
 
     #[test]
+    fn test_row_limit_applies_after_max_score_deduplication() {
+        assert_eq!(
+            collapse_scored_rows([(3, 2.0), (1, 3.0), (1, 4.0), (2, 2.0)], 2),
+            vec![(1, 4.0), (2, 2.0)],
+        );
+    }
+
+    #[test]
     fn test_sync_df_kill_switch_parser() {
         for value in [None, Some(""), Some("1"), Some("on"), Some("false")] {
             assert!(
@@ -1025,9 +1059,9 @@ mod tests {
     }
 
     #[test]
-    fn test_plugin_version_tracks_row_addr_domain_gate() {
+    fn test_plugin_version_supports_flattened_json() {
         let plugin = InvertedIndexPlugin;
-        assert_eq!(plugin.version(), INVERTED_ROW_ADDR_DOMAIN_VERSION);
+        assert_eq!(plugin.version(), INVERTED_FLATTENED_JSON_VERSION);
     }
 
     fn list_documents<Offset: OffsetSizeTrait>(values: ArrayRef) -> ArrayRef {

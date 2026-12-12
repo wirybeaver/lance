@@ -5,6 +5,7 @@ use crate::scalar::inverted::DocumentGranularity;
 use crate::scalar::inverted::document_tokenizer::{DocType, JsonTokenizerMode};
 use crate::scalar::inverted::tokenizer::document_tokenizer::LanceTokenizer;
 use lance_core::{Error, Result};
+use roaring::RoaringBitmap;
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -20,9 +21,10 @@ pub fn uses_fuzzy_expansion(fuzziness: Option<u32>) -> bool {
 }
 
 /// Fully resolved fuzzy options for one token.
-pub(crate) struct FuzzyTermOptions<'a> {
-    pub(crate) edit_distance: u32,
-    pub(crate) exact_prefix: &'a str,
+#[doc(hidden)]
+pub struct FuzzyTermOptions<'a> {
+    pub edit_distance: u32,
+    pub exact_prefix: &'a str,
     pub(crate) fuzzy_suffix: &'a str,
 }
 
@@ -32,14 +34,32 @@ pub(crate) struct FuzzyTermOptions<'a> {
 /// exact; automatic fuzziness and the caller's prefix length apply only to the
 /// value. Prefix lengths count Unicode scalar values, even though the returned
 /// prefix remains a byte slice for the FST automaton.
-pub(crate) fn fuzzy_term_options<'a>(
+#[doc(hidden)]
+pub fn fuzzy_term_options<'a>(
     token: &'a str,
     token_type: &DocType,
+    mode: Option<JsonTokenizerMode>,
     fuzziness: Option<u32>,
     prefix_length: u32,
 ) -> FuzzyTermOptions<'a> {
-    let value_start = token_type.prefix_len(token);
-    let value = &token[value_start..];
+    let (value, fuzziness) = match (token_type, mode) {
+        (DocType::Json, Some(mode @ JsonTokenizerMode::FlattenedSubDocs)) => {
+            let (_, value_type, value) = mode
+                .split_triplet(token)
+                .expect("valid flattened JSON token");
+            // Generated array ordinals must match exactly even in fuzzy queries.
+            (
+                value,
+                if value_type == "ordinal" {
+                    Some(0)
+                } else {
+                    fuzziness
+                },
+            )
+        }
+        _ => (&token[token_type.prefix_len(token)..], fuzziness),
+    };
+    let value_start = token.len() - value.len();
     let edit_distance = fuzziness.unwrap_or_else(|| MatchQuery::auto_fuzziness(value));
     let value_prefix_end = value
         .char_indices()
@@ -1113,8 +1133,17 @@ pub struct Tokens {
     // None means term groups follow phrase positions. Ngrams require independent
     // Match groups even though their tokenizer emits all tokens at position zero.
     term_groups: Option<Vec<u32>>,
+    // Original term-group ranges survive fuzzy expansion, even if a guard has no hits.
+    json_predicates: Vec<JsonPredicate>,
     tokens_map: HashMap<String, usize>,
     token_type: DocType,
+}
+
+/// Logical Match groups of a positional JSON predicate, before vocabulary expansion.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JsonPredicate {
+    pub ordinals: std::ops::Range<u32>,
+    pub values: std::ops::Range<u32>,
 }
 
 impl Tokens {
@@ -1167,9 +1196,21 @@ impl Tokens {
             tokens: tokens_vec,
             positions,
             term_groups: None,
+            json_predicates: Vec::new(),
             tokens_map,
             token_type,
         }
+    }
+
+    /// Positional constraints of flattened JSON predicates, keyed by original Match group.
+    pub fn json_predicates(&self) -> &[JsonPredicate] {
+        &self.json_predicates
+    }
+
+    /// Restore predicate boundaries when reconstructing prepared tokens from parts.
+    pub fn with_json_predicates(mut self, predicates: Vec<JsonPredicate>) -> Self {
+        self.json_predicates = predicates;
+        self
     }
 
     pub fn len(&self) -> usize {
@@ -1256,6 +1297,10 @@ impl<'a> IntoIterator for &'a Tokens {
 }
 
 pub fn collect_query_tokens(text: &str, tokenizer: &mut Box<dyn LanceTokenizer>) -> Tokens {
+    if tokenizer.json_tokenizer_mode() == Some(JsonTokenizerMode::FlattenedSubDocs) {
+        return try_collect_query_tokens(text, tokenizer)
+            .unwrap_or_else(|_| Tokens::new(Vec::new(), DocType::Json));
+    }
     let token_type = tokenizer.doc_type();
     let has_independent_query_tokens = tokenizer.query_tokens_are_independent();
     let stream = tokenizer.token_stream_for_search(text);
@@ -1267,6 +1312,30 @@ pub fn try_collect_query_tokens(
     text: &str,
     tokenizer: &mut Box<dyn LanceTokenizer>,
 ) -> Result<Tokens> {
+    if let Some(mode @ JsonTokenizerMode::FlattenedSubDocs) = tokenizer.json_tokenizer_mode() {
+        let mut terms = Vec::new();
+        let mut predicates = Vec::new();
+        for predicate in mode.predicates(text) {
+            let start = terms.len();
+            let mut values_start = start;
+            let mut stream = tokenizer.token_stream_for_search(predicate);
+            while let Some(term) = stream.try_next().map_err(Error::invalid_input)? {
+                if matches!(mode.split_triplet(&term.text), Some((_, "ordinal", _))) {
+                    values_start += 1;
+                }
+                terms.push(term.text.clone());
+            }
+            if values_start == terms.len() {
+                terms.truncate(start);
+            } else if values_start > start {
+                predicates.push(JsonPredicate {
+                    ordinals: start as u32..values_start as u32,
+                    values: values_start as u32..terms.len() as u32,
+                });
+            }
+        }
+        return Ok(Tokens::new(terms, DocType::Json).with_json_predicates(predicates));
+    }
     let token_type = tokenizer.doc_type();
     let has_independent_query_tokens = tokenizer.query_tokens_are_independent();
     let stream = tokenizer.token_stream_for_search(text);
@@ -1331,37 +1400,81 @@ fn finish_tokens(
     }
 }
 
-#[doc(hidden)]
-pub fn effective_json_query_operator(
-    mode: Option<JsonTokenizerMode>,
+/// Match tokens within a single internal document, propagating tokenization errors.
+///
+/// For JSON arrays, all required query positions must match the same sub-document.
+/// Tokens sharing a query position are alternatives.
+///
+/// ```
+/// use lance_index::scalar::InvertedIndexParams;
+/// use lance_index::scalar::inverted::query::{
+///     collect_query_tokens, document_matches_query, Operator,
+/// };
+///
+/// let mut tokenizer = InvertedIndexParams::default().build()?;
+/// let tokens = collect_query_tokens("alpha beta", &mut tokenizer);
+/// assert!(document_matches_query("alpha beta", &mut tokenizer, &tokens, Operator::And)?);
+/// # Ok::<(), lance_core::Error>(())
+/// ```
+pub fn document_matches_query(
+    text: &str,
+    tokenizer: &mut Box<dyn LanceTokenizer>,
     query_tokens: &Tokens,
     operator: Operator,
-) -> Operator {
-    if mode == Some(JsonTokenizerMode::FlattenedSubDocs)
-        && query_tokens.into_iter().any(|token| {
-            token.split_once(',').is_some_and(|(path, value)| {
-                path.ends_with("$idx") && value.starts_with("ordinal,")
-            })
-        })
-    {
-        Operator::And
-    } else {
-        operator
+) -> Result<bool> {
+    if tokenizer.json_tokenizer_mode() == Some(JsonTokenizerMode::FlattenedSubDocs) {
+        let mut hits = super::json_match::JsonMatch::new(query_tokens, operator)?;
+        let mut indices = HashMap::<&str, Vec<usize>>::new();
+        for (i, term) in query_tokens.into_iter().enumerate() {
+            indices.entry(term).or_default().push(i);
+        }
+        for node in tokenizer.documents_with_parents(text)? {
+            hits.add_node(0, node.id, node.parent);
+            for token in node.tokens {
+                if let Some(terms) = indices.get(token.text.as_str()) {
+                    for &i in terms {
+                        hits.add_hit(i, 0, node.id, 1.0);
+                    }
+                }
+            }
+        }
+        return Ok(!hits.finish()?.is_empty());
     }
+    let sub_docs = tokenizer.token_streams_for_doc(text)?;
+    Ok(sub_docs.into_iter().any(|tokens| match operator {
+        Operator::Or => tokens
+            .iter()
+            .any(|token| query_tokens.contains(&token.text)),
+        Operator::And => {
+            let mut remaining_groups = (0..query_tokens.len())
+                .map(|index| query_tokens.term_group(index))
+                .collect::<RoaringBitmap>();
+            if remaining_groups.is_empty() {
+                return false;
+            }
+            for token in tokens {
+                for index in 0..query_tokens.len() {
+                    if token.text == query_tokens.get_token(index) {
+                        remaining_groups.remove(query_tokens.term_group(index));
+                    }
+                }
+                if remaining_groups.is_empty() {
+                    return true;
+                }
+            }
+            false
+        }
+    }))
 }
 
+/// Return whether any query token matches, treating tokenization errors as no match.
+#[deprecated(note = "use document_matches_query to propagate tokenization errors")]
 pub fn has_query_token(
     text: &str,
     tokenizer: &mut Box<dyn LanceTokenizer>,
     query_tokens: &Tokens,
 ) -> bool {
-    let mut stream = tokenizer.token_stream_for_doc(text);
-    while let Some(token) = stream.next() {
-        if query_tokens.contains(&token.text) {
-            return true;
-        }
-    }
-    false
+    document_matches_query(text, tokenizer, query_tokens, Operator::Or).unwrap_or(false)
 }
 
 fn fill_match_query_columns(
@@ -1464,6 +1577,24 @@ pub fn fill_fts_query_column(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scalar::InvertedIndexParams;
+
+    #[test]
+    fn test_document_match_query_position_alternatives() {
+        let mut tokenizer = InvertedIndexParams::default().build().unwrap();
+        let tokens = Tokens::with_positions(
+            vec!["red".to_string(), "blue".to_string(), "shoe".to_string()],
+            vec![0, 0, 1],
+            DocType::Text,
+        );
+        assert!(
+            document_matches_query("blue shoe", &mut tokenizer, &tokens, Operator::And).unwrap()
+        );
+        assert!(
+            !document_matches_query("red blue", &mut tokenizer, &tokens, Operator::And).unwrap()
+        );
+        assert!(document_matches_query("red blue", &mut tokenizer, &tokens, Operator::Or).unwrap());
+    }
 
     #[rstest::rstest]
     #[case::ngram(
@@ -1559,17 +1690,23 @@ mod tests {
 
     #[test]
     fn test_json_fuzzy_options_keep_path_and_type_exact() {
-        let automatic = fuzzy_term_options("payload,str,éclair", &DocType::Json, None, 1);
+        let automatic = fuzzy_term_options(
+            r"a\,b,str,éclair",
+            &DocType::Json,
+            Some(JsonTokenizerMode::FlattenedSubDocs),
+            None,
+            1,
+        );
         assert_eq!(automatic.edit_distance, 2);
-        assert_eq!(automatic.exact_prefix, "payload,str,é");
+        assert_eq!(automatic.exact_prefix, r"a\,b,str,é");
         assert_eq!(automatic.fuzzy_suffix, "clair");
 
-        let explicit = fuzzy_term_options("payload,str,éclair", &DocType::Json, Some(1), 0);
+        let explicit = fuzzy_term_options("payload,str,éclair", &DocType::Json, None, Some(1), 0);
         assert_eq!(explicit.edit_distance, 1);
         assert_eq!(explicit.exact_prefix, "payload,str,");
         assert_eq!(explicit.fuzzy_suffix, "éclair");
 
-        let text = fuzzy_term_options("éclair", &DocType::Text, None, 1);
+        let text = fuzzy_term_options("éclair", &DocType::Text, None, None, 1);
         assert_eq!(text.edit_distance, 2);
         assert_eq!(text.exact_prefix, "é");
         assert_eq!(text.fuzzy_suffix, "clair");

@@ -56,6 +56,17 @@ class InvertedIndexParamsTest {
   }
 
   @Test
+  void flattenedJsonModeIsSerialized() {
+    ScalarIndexParams params =
+        InvertedIndexParams.builder()
+            .jsonTokenizerMode(JsonTokenizerMode.FLATTENED_SUB_DOCS)
+            .build();
+
+    Map<String, Object> json = JsonUtils.fromJson(params.getJsonParams().orElseThrow());
+    assertEquals("flattened_sub_docs", json.get("json_tokenizer_mode"));
+  }
+
+  @Test
   void blockSizeIsSerialized() {
     ScalarIndexParams params = InvertedIndexParams.builder().blockSize(128).build();
 

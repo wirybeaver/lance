@@ -7138,6 +7138,73 @@ def test_nested_field_bitmap_index(tmp_path):
     assert results.num_rows == 51  # 34 + 17 from new data
 
 
+def test_flattened_json_match_paths(tmp_path):
+    documents = [
+        '{"a..b":1}',
+        '{"a":[{"b":1}], "":{"[0]":1}}',
+        r'{"a":[{"b":2},{"b":1}], "\\e":{"[0]":1}}',
+        '{"a":"x,number,1"}',
+        '{"a,str,x":1}',
+        '{"cart":[{"sizes":[42],"colors":["white"]},{"sizes":[41],"colors":["red"]}]}',
+        '{"cart":[{"sizes":[42],"colors":["red"]}]}',
+    ]
+    table = pa.table(
+        {"doc": pa.array(documents, type=pa.json_()), "id": range(len(documents))}
+    )
+    dataset = lance.write_dataset(table, tmp_path)
+    dataset.create_scalar_index(
+        "doc",
+        index_type="INVERTED",
+        json_tokenizer_mode="flattened_sub_docs",
+        base_tokenizer="raw",
+    )
+
+    def matched_ids(query):
+        matches = dataset.to_table(columns=["id"], full_text_query=query)
+        return sorted(matches["id"].to_pylist())
+
+    assert matched_ids(MatchQuery(r"a\.\.b,number,1", "doc")) == [0]
+    assert matched_ids(MatchQuery("a[*].b,number,1", "doc")) == [1, 2]
+    assert matched_ids(MatchQuery("a[0].b,number,1", "doc")) == [1]
+    assert matched_ids(MatchQuery(r"\e.\[0\],number,1", "doc")) == [1]
+    assert matched_ids(MatchQuery(r"\\e.\[0\],number,1", "doc")) == [2]
+    assert matched_ids(MatchQuery("a,str,x,number,1", "doc")) == [3]
+    assert matched_ids(MatchQuery(r"a\,str\,x,number,1", "doc")) == [4]
+    query = "cart[*].sizes[0],number,42;cart[*].colors[0],str,red"
+    assert matched_ids(MatchQuery(query, "doc", operator=FullTextOperator.AND)) == [6]
+
+
+def test_flattened_json_positional_or(tmp_path):
+    documents = [
+        '{"a":[7]}',
+        '{"a":[0],"b;c":"x;y"}',
+        '{"a":[7],"b;c":"x;y"}',
+        '{"a":[0,7]}',
+    ]
+    table = pa.table({"id": range(4), "doc": pa.array(documents, type=pa.json_())})
+    dataset = lance.write_dataset(table, tmp_path)
+    dataset.create_scalar_index(
+        "doc",
+        "INVERTED",
+        json_tokenizer_mode="flattened_sub_docs",
+        base_tokenizer="raw",
+    )
+    terms = r"a[0],number,7;b\;c,str,x\;y"
+    for operator, expected in [
+        (FullTextOperator.OR, [0, 1, 2]),
+        (FullTextOperator.AND, [2]),
+    ]:
+        query = MatchQuery(terms, "doc", operator=operator)
+        assert (
+            sorted(
+                dataset.to_table(columns=["id"], full_text_query=query)[
+                    "id"
+                ].to_pylist()
+            )
+            == expected
+        )
+
+
 def test_json_inverted_match_query(tmp_path):
     # Prepare dataset with JSON data
     json_data = [
@@ -7178,7 +7245,10 @@ def test_json_inverted_match_query(tmp_path):
         stem=True,
         lower_case=True,
         remove_stop_words=True,
+        json_tokenizer_mode="flattened_sub_docs",
     )
+    details = dataset.describe_indices()[0].details
+    assert details["json_tokenizer_mode"] == "flattened_sub_docs"
 
     # Test match query with token exceeding max_token_length
     results = dataset.to_table(
@@ -7194,7 +7264,7 @@ def test_json_inverted_match_query(tmp_path):
 
     # Test language match
     results = dataset.to_table(
-        full_text_query=MatchQuery("Language,str,english", "json_col")
+        full_text_query=MatchQuery("Language[*],str,english", "json_col")
     )
     assert results.num_rows == 3
 
