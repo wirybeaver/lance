@@ -3,7 +3,6 @@
 
 //! Flat Match filtering and query execution nodes.
 
-use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
 
 use arrow::array::BooleanBuilder;
@@ -41,8 +40,8 @@ use lance_index::prefilter::FilterLoader;
 use lance_index::scalar::inverted::builder::document_input;
 use lance_index::scalar::inverted::document_tokenizer::LanceTokenizer;
 use lance_index::scalar::inverted::query::{
-    FtsSearchParams, MatchQuery, Operator, Tokens, has_query_token, try_collect_query_tokens,
-    uses_fuzzy_expansion,
+    FtsSearchParams, MatchQuery, Operator, Tokens, document_matches_query,
+    try_collect_query_tokens, uses_fuzzy_expansion,
 };
 use lance_index::scalar::inverted::{
     DocumentGranularity, FlatBm25FuzzyOptions, FlatBm25SearchOptions, MemBM25Scorer,
@@ -131,37 +130,6 @@ struct FlatMatchFilterStreamOptions {
     index_name: Option<String>,
     resolved_field: Option<ResolvedFtsField>,
     metrics_set: ExecutionPlanMetricsSet,
-}
-
-fn document_matches_query(
-    text: &str,
-    tokenizer: &mut Box<dyn LanceTokenizer>,
-    query_tokens: &Tokens,
-    operator: Operator,
-) -> bool {
-    match operator {
-        Operator::Or => has_query_token(text, tokenizer, query_tokens),
-        Operator::And => {
-            let mut remaining_groups = (0..query_tokens.len())
-                .map(|index| query_tokens.term_group(index))
-                .collect::<HashSet<_>>();
-            if remaining_groups.is_empty() {
-                return false;
-            }
-            let mut stream = tokenizer.token_stream_for_doc(text);
-            while let Some(token) = stream.next() {
-                for index in 0..query_tokens.len() {
-                    if token.text == query_tokens.get_token(index) {
-                        remaining_groups.remove(&query_tokens.term_group(index));
-                    }
-                }
-                if remaining_groups.is_empty() {
-                    return true;
-                }
-            }
-            false
-        }
-    }
 }
 
 impl DisplayAs for FlatMatchFilterExec {
@@ -423,16 +391,15 @@ impl FlatMatchFilterExec {
         tokenizer: &mut Box<dyn LanceTokenizer>,
         query_tokens: &Tokens,
         operator: Operator,
-    ) -> BooleanArray {
+    ) -> Result<BooleanArray> {
         let mut predicate = BooleanBuilder::with_capacity(text_col.len());
         for doc in iter_str_array(text_col) {
-            predicate.append_value(
-                doc.is_some_and(|doc| {
-                    document_matches_query(doc, tokenizer, query_tokens, operator)
-                }),
-            );
+            predicate.append_value(match doc {
+                Some(doc) => document_matches_query(doc, tokenizer, query_tokens, operator)?,
+                None => false,
+            });
         }
-        predicate.finish()
+        Ok(predicate.finish())
     }
 
     async fn build_filter_stream(
@@ -521,7 +488,7 @@ impl FlatMatchFilterExec {
                             &mut tokenizer,
                             &query_tokens,
                             query_operator,
-                        ) {
+                        )? {
                             matches[document.row_index] = true;
                         }
                     }
@@ -542,7 +509,7 @@ impl FlatMatchFilterExec {
                     &mut tokenizer,
                     &query_tokens,
                     query_operator,
-                );
+                )?;
                 Ok(arrow::compute::filter_record_batch(&batch, &predicate)?)
             }
         });
@@ -1388,26 +1355,20 @@ mod tests {
         let document = format!("{first} {rest}");
         let mut tokenizer = params.build().unwrap();
         let query_tokens = try_collect_query_tokens(first, &mut tokenizer).unwrap();
-        assert!(super::document_matches_query(
-            &document,
-            &mut tokenizer,
-            &query_tokens,
-            Operator::Or,
-        ));
+        assert!(
+            super::document_matches_query(&document, &mut tokenizer, &query_tokens, Operator::Or,)
+                .unwrap()
+        );
 
         let query_tokens = try_collect_query_tokens(&document, &mut tokenizer).unwrap();
-        assert!(!super::document_matches_query(
-            first,
-            &mut tokenizer,
-            &query_tokens,
-            Operator::And,
-        ));
-        assert!(super::document_matches_query(
-            &document,
-            &mut tokenizer,
-            &query_tokens,
-            Operator::And,
-        ));
+        assert!(
+            !super::document_matches_query(first, &mut tokenizer, &query_tokens, Operator::And,)
+                .unwrap()
+        );
+        assert!(
+            super::document_matches_query(&document, &mut tokenizer, &query_tokens, Operator::And,)
+                .unwrap()
+        );
     }
 
     #[test]
@@ -1423,7 +1384,8 @@ mod tests {
             &mut tokenizer,
             &query_tokens,
             Operator::Or,
-        );
+        )
+        .unwrap();
 
         assert_eq!(result.len(), 3);
         assert!(result.value(0), "expected match in 'hello world'");
@@ -1495,9 +1457,11 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(has_query_token("hello", &mut tokenizer, &query_tokens));
         assert!(
-            !has_query_token("HELLO", &mut tokenizer, &query_tokens),
+            document_matches_query("hello", &mut tokenizer, &query_tokens, Operator::Or).unwrap()
+        );
+        assert!(
+            !document_matches_query("HELLO", &mut tokenizer, &query_tokens, Operator::Or).unwrap(),
             "legacy FTS indices should continue using on-disk tokenizer params"
         );
     }
