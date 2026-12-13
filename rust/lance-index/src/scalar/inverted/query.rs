@@ -7,6 +7,7 @@ use crate::scalar::inverted::tokenizer::document_tokenizer::LanceTokenizer;
 use lance_core::{Error, Result};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
 use std::collections::{HashMap, HashSet};
 
 /// Return whether a Match query requires vocabulary expansion.
@@ -20,9 +21,10 @@ pub fn uses_fuzzy_expansion(fuzziness: Option<u32>) -> bool {
 }
 
 /// Fully resolved fuzzy options for one token.
-pub(crate) struct FuzzyTermOptions<'a> {
-    pub(crate) edit_distance: u32,
-    pub(crate) exact_prefix: &'a str,
+#[doc(hidden)]
+pub struct FuzzyTermOptions<'a> {
+    pub edit_distance: u32,
+    pub exact_prefix: &'a str,
     pub(crate) fuzzy_suffix: &'a str,
 }
 
@@ -32,14 +34,32 @@ pub(crate) struct FuzzyTermOptions<'a> {
 /// exact; automatic fuzziness and the caller's prefix length apply only to the
 /// value. Prefix lengths count Unicode scalar values, even though the returned
 /// prefix remains a byte slice for the FST automaton.
-pub(crate) fn fuzzy_term_options<'a>(
+#[doc(hidden)]
+pub fn fuzzy_term_options<'a>(
     token: &'a str,
     token_type: &DocType,
+    mode: Option<JsonTokenizerMode>,
     fuzziness: Option<u32>,
     prefix_length: u32,
 ) -> FuzzyTermOptions<'a> {
-    let value_start = token_type.prefix_len(token);
-    let value = &token[value_start..];
+    let (value, fuzziness) = match (token_type, mode) {
+        (DocType::Json, Some(mode @ JsonTokenizerMode::FlattenedSubDocs)) => {
+            let (_, value_type, value) = mode
+                .split_triplet(token)
+                .expect("valid flattened JSON token");
+            // Generated array ordinals must match exactly even in fuzzy queries.
+            (
+                value,
+                if value_type == "ordinal" {
+                    Some(0)
+                } else {
+                    fuzziness
+                },
+            )
+        }
+        _ => (&token[token_type.prefix_len(token)..], fuzziness),
+    };
+    let value_start = token.len() - value.len();
     let edit_distance = fuzziness.unwrap_or_else(|| MatchQuery::auto_fuzziness(value));
     let value_prefix_end = value
         .char_indices()
@@ -1113,8 +1133,17 @@ pub struct Tokens {
     // None means term groups follow phrase positions. Ngrams require independent
     // Match groups even though their tokenizer emits all tokens at position zero.
     term_groups: Option<Vec<u32>>,
-    tokens_map: HashMap<String, usize>,
+    // Original term-group ranges survive fuzzy expansion, even if a guard has no hits.
+    json_predicates: Vec<JsonPredicate>,
+    tokens_map: HashMap<String, SmallVec<[usize; 1]>>,
     token_type: DocType,
+}
+
+/// Logical Match groups of a positional JSON predicate, before vocabulary expansion.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JsonPredicate {
+    pub ordinals: std::ops::Range<u32>,
+    pub values: std::ops::Range<u32>,
 }
 
 impl Tokens {
@@ -1156,20 +1185,30 @@ impl Tokens {
 
     pub fn with_positions(tokens: Vec<String>, positions: Vec<u32>, token_type: DocType) -> Self {
         debug_assert_eq!(tokens.len(), positions.len());
-        let mut tokens_vec = vec![];
-        let mut tokens_map = HashMap::new();
-        for (idx, token) in tokens.into_iter().enumerate() {
-            tokens_vec.push(token.clone());
-            tokens_map.insert(token, idx);
+        let mut tokens_map = HashMap::<String, SmallVec<[usize; 1]>>::with_capacity(tokens.len());
+        for (idx, token) in tokens.iter().enumerate() {
+            tokens_map.entry(token.clone()).or_default().push(idx);
         }
 
         Self {
-            tokens: tokens_vec,
+            tokens,
             positions,
             term_groups: None,
+            json_predicates: Vec::new(),
             tokens_map,
             token_type,
         }
+    }
+
+    /// Positional constraints of flattened JSON predicates, keyed by original Match group.
+    pub fn json_predicates(&self) -> &[JsonPredicate] {
+        &self.json_predicates
+    }
+
+    /// Restore predicate boundaries when reconstructing prepared tokens from parts.
+    pub fn with_json_predicates(mut self, predicates: Vec<JsonPredicate>) -> Self {
+        self.json_predicates = predicates;
+        self
     }
 
     pub fn len(&self) -> usize {
@@ -1189,7 +1228,11 @@ impl Tokens {
     }
 
     pub fn token_index(&self, token: &str) -> Option<usize> {
-        self.tokens_map.get(token).copied()
+        self.token_indices(token).last().copied()
+    }
+
+    pub(super) fn token_indices(&self, token: &str) -> &[usize] {
+        self.tokens_map.get(token).map_or(&[], SmallVec::as_slice)
     }
 
     pub fn get_token(&self, index: usize) -> &str {
@@ -1256,6 +1299,10 @@ impl<'a> IntoIterator for &'a Tokens {
 }
 
 pub fn collect_query_tokens(text: &str, tokenizer: &mut Box<dyn LanceTokenizer>) -> Tokens {
+    if tokenizer.json_tokenizer_mode() == Some(JsonTokenizerMode::FlattenedSubDocs) {
+        return try_collect_query_tokens(text, tokenizer)
+            .unwrap_or_else(|_| Tokens::new(Vec::new(), DocType::Json));
+    }
     let token_type = tokenizer.doc_type();
     let has_independent_query_tokens = tokenizer.query_tokens_are_independent();
     let stream = tokenizer.token_stream_for_search(text);
@@ -1267,6 +1314,30 @@ pub fn try_collect_query_tokens(
     text: &str,
     tokenizer: &mut Box<dyn LanceTokenizer>,
 ) -> Result<Tokens> {
+    if let Some(mode @ JsonTokenizerMode::FlattenedSubDocs) = tokenizer.json_tokenizer_mode() {
+        let mut terms = Vec::new();
+        let mut predicates = Vec::new();
+        for predicate in mode.predicates(text) {
+            let start = terms.len();
+            let mut values_start = start;
+            let mut stream = tokenizer.token_stream_for_search(predicate);
+            while let Some(term) = stream.try_next().map_err(Error::invalid_input)? {
+                if matches!(mode.split_triplet(&term.text), Some((_, "ordinal", _))) {
+                    values_start += 1;
+                }
+                terms.push(term.text.clone());
+            }
+            if values_start == terms.len() {
+                terms.truncate(start);
+            } else if values_start > start {
+                predicates.push(JsonPredicate {
+                    ordinals: start as u32..values_start as u32,
+                    values: values_start as u32..terms.len() as u32,
+                });
+            }
+        }
+        return Ok(Tokens::new(terms, DocType::Json).with_json_predicates(predicates));
+    }
     let token_type = tokenizer.doc_type();
     let has_independent_query_tokens = tokenizer.query_tokens_are_independent();
     let stream = tokenizer.token_stream_for_search(text);
@@ -1328,25 +1399,6 @@ fn finish_tokens(
         tokens.with_term_groups(term_groups)
     } else {
         tokens
-    }
-}
-
-#[doc(hidden)]
-pub fn effective_json_query_operator(
-    mode: Option<JsonTokenizerMode>,
-    query_tokens: &Tokens,
-    operator: Operator,
-) -> Operator {
-    if mode == Some(JsonTokenizerMode::FlattenedSubDocs)
-        && query_tokens.into_iter().any(|token| {
-            token.split_once(',').is_some_and(|(path, value)| {
-                path.ends_with("$idx") && value.starts_with("ordinal,")
-            })
-        })
-    {
-        Operator::And
-    } else {
-        operator
     }
 }
 
@@ -1559,17 +1611,23 @@ mod tests {
 
     #[test]
     fn test_json_fuzzy_options_keep_path_and_type_exact() {
-        let automatic = fuzzy_term_options("payload,str,éclair", &DocType::Json, None, 1);
+        let automatic = fuzzy_term_options(
+            r"a\,b,str,éclair",
+            &DocType::Json,
+            Some(JsonTokenizerMode::FlattenedSubDocs),
+            None,
+            1,
+        );
         assert_eq!(automatic.edit_distance, 2);
-        assert_eq!(automatic.exact_prefix, "payload,str,é");
+        assert_eq!(automatic.exact_prefix, r"a\,b,str,é");
         assert_eq!(automatic.fuzzy_suffix, "clair");
 
-        let explicit = fuzzy_term_options("payload,str,éclair", &DocType::Json, Some(1), 0);
+        let explicit = fuzzy_term_options("payload,str,éclair", &DocType::Json, None, Some(1), 0);
         assert_eq!(explicit.edit_distance, 1);
         assert_eq!(explicit.exact_prefix, "payload,str,");
         assert_eq!(explicit.fuzzy_suffix, "éclair");
 
-        let text = fuzzy_term_options("éclair", &DocType::Text, None, 1);
+        let text = fuzzy_term_options("éclair", &DocType::Text, None, None, 1);
         assert_eq!(text.edit_distance, 2);
         assert_eq!(text.exact_prefix, "é");
         assert_eq!(text.fuzzy_suffix, "clair");
