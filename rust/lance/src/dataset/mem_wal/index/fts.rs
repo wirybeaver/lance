@@ -63,9 +63,8 @@ use lance_core::datatypes::Schema as LanceSchema;
 use lance_core::{Error, Result};
 use lance_index::scalar::IndexStore as _;
 use lance_index::scalar::InvertedIndexParams;
-use lance_index::scalar::inverted::query::{
-    FtsQuery, Operator, Tokens, collect_query_tokens, effective_json_query_operator,
-};
+use lance_index::scalar::inverted::json_match::JsonMatch;
+use lance_index::scalar::inverted::query::{FtsQuery, Operator, Tokens, collect_query_tokens};
 use lance_index::scalar::inverted::tokenizer::document_tokenizer::{
     DocType, JsonTokenizerMode, LanceTokenizer,
 };
@@ -2022,7 +2021,7 @@ impl FtsMemIndex {
                     .ok_or_else(|| Error::internal("query-local FTS total token count overflow"))?;
             }
             let retain_document = if allowed_terms.is_some() {
-                retained_term
+                retained_term || self.flattened_sub_docs
             } else {
                 belongs_in_corpus
             };
@@ -2373,11 +2372,8 @@ impl FtsMemIndex {
                     }
                     let st = index.state.load_full();
                     let tokens = index.analyze_for_search(&query.terms);
-                    let operator = index.effective_match_operator(&tokens, query.operator);
                     let rows = index
-                        .collapse_sub_docs(
-                            index.search_match_with_scorer(&st, &tokens, operator, scorer),
-                        )
+                        .search_match_with_scorer(&st, &tokens, query.operator, scorer)
                         .into_iter()
                         .map(|entry| (entry.row_position, entry.score))
                         .collect();
@@ -2387,7 +2383,7 @@ impl FtsMemIndex {
                     let st = index.state.load_full();
                     let tokens = index.analyze_for_search(&query.terms);
                     let rows = index
-                        .collapse_sub_docs(
+                        .collapse_phrase_hits(
                             index.search_phrase_with_scorer(&st, &tokens, query.slop, scorer),
                         )
                         .into_iter()
@@ -2525,13 +2521,13 @@ impl FtsMemIndex {
     pub fn search(&self, term: &str) -> Vec<FtsEntry> {
         let st = self.state.load_full();
         let tokens = self.analyze_for_search(term);
-        self.collapse_sub_docs(self.search_match(
+        self.search_match(
             &st.snapshot(),
             &tokens,
-            self.effective_match_operator(&tokens, Operator::Or),
+            Operator::Or,
             &SearchOptions::new(),
             RowPosition::MAX,
-        ))
+        )
     }
 
     /// Search for documents containing an exact phrase, optionally allowing
@@ -2539,7 +2535,7 @@ impl FtsMemIndex {
     pub fn search_phrase(&self, phrase: &str, slop: u32) -> Vec<FtsEntry> {
         let st = self.state.load_full();
         let tokens = self.analyze_for_search(phrase);
-        self.collapse_sub_docs(self.search_phrase_tokens(&st.snapshot(), &tokens, slop, true))
+        self.collapse_phrase_hits(self.search_phrase_tokens(&st.snapshot(), &tokens, slop, true))
     }
 
     /// Freeze the current mutable tail into an immutable partition, so a
@@ -2576,7 +2572,7 @@ impl FtsMemIndex {
     ) -> Vec<FtsEntry> {
         let st = self.state.load_full();
         let tokens = self.tokenize_fuzzy_query(query, fuzziness);
-        self.collapse_sub_docs(self.search_fuzzy_tokens(
+        self.search_fuzzy_tokens(
             &st.snapshot(),
             &tokens,
             Operator::Or,
@@ -2584,7 +2580,7 @@ impl FtsMemIndex {
             0,
             max_expansions,
             true,
-        ))
+        )
     }
 
     /// BM25 OR-search over the query tokens, scored with one corpus-wide
@@ -2593,6 +2589,80 @@ impl FtsMemIndex {
     /// pruning threshold, then each partition's WAND prunes against the
     /// shared rising threshold (instead of every partition cold-starting).
     /// Without a limit, an exact O(matches) scan across partitions + tail.
+    fn search_json_nodes(
+        &self,
+        view: &IndexSnapshot<'_>,
+        tokens: &Tokens,
+        operator: Operator,
+        scorer: &MemBM25Scorer,
+        include_tail: bool,
+    ) -> Vec<FtsEntry> {
+        let mut hits =
+            JsonMatch::new(tokens, operator).expect("JSON tokenizer emits path,type,value terms");
+        // MemWAL appends all nodes of a row in ID order. Freezing and merging
+        // preserve this run, so node ID differences are local document offsets.
+        let mut record = |term, row, node: u32, score, parent_at: &dyn Fn(u32) -> u32| {
+            hits.add_hit(term, row, node, score);
+            let mut current = node;
+            while current != 0 {
+                let parent = parent_at(node - current);
+                hits.add_node(row, current, parent);
+                current = parent;
+            }
+        };
+        for (i, term) in tokens.into_iter().enumerate() {
+            let weight = scorer.query_weight(term);
+            for part in view.state.partitions.iter() {
+                let Some(term_id) = part.term_id(term) else {
+                    continue;
+                };
+                let docs = &part.docs;
+                let mut cursor = PostingCursor::new(part, term_id);
+                while let Some(id) = cursor.doc() {
+                    let score = weight * scorer.doc_weight(cursor.freq(), docs.num_tokens(id));
+                    record(
+                        i,
+                        docs.row_id(id),
+                        docs.coordinate(id, 0),
+                        score,
+                        &|offset| docs.coordinate(id - offset, 1),
+                    );
+                    cursor.advance();
+                }
+            }
+            if include_tail && let Some(entry) = view.state.tail.terms.get(term.as_str()) {
+                for chunk in entry.value().load().chunks() {
+                    let Some(batch) = view.tail.batch_for(chunk.batch_position) else {
+                        continue;
+                    };
+                    for (&position, &freq) in
+                        chunk.row_positions.iter().zip(chunk.frequencies.iter())
+                    {
+                        let id = (position - batch.document_position_start) as usize;
+                        let doc = &batch.documents[id];
+                        let score = weight * scorer.doc_weight(freq, doc.num_tokens);
+                        record(
+                            i,
+                            doc.key.row_position,
+                            doc.key.doc_index[0],
+                            score,
+                            &|offset| batch.documents[id - offset as usize].key.doc_index[1],
+                        );
+                    }
+                }
+            }
+        }
+        hits.finish()
+            .expect("MemWAL snapshot contains complete JSON rows")
+            .into_iter()
+            .map(|(row_position, score)| FtsEntry {
+                row_position,
+                score,
+                doc_index: None,
+            })
+            .collect()
+    }
+
     fn search_match(
         &self,
         view: &IndexSnapshot<'_>,
@@ -2601,6 +2671,19 @@ impl FtsMemIndex {
         options: &SearchOptions,
         max_visible: RowPosition,
     ) -> Vec<FtsEntry> {
+        if self.flattened_sub_docs {
+            let scorer = build_scorer(
+                view.state,
+                &view.tail,
+                &query_tokens_to_vec(query_tokens),
+                options.include_tail,
+            );
+            return self
+                .search_json_nodes(view, query_tokens, operator, &scorer, options.include_tail)
+                .into_iter()
+                .filter(|entry| entry.row_position <= max_visible)
+                .collect();
+        }
         if operator == Operator::And && has_grouped_terms(query_tokens) {
             let groups = query_position_groups(query_tokens, false)
                 .into_iter()
@@ -2690,6 +2773,9 @@ impl FtsMemIndex {
         operator: Operator,
         scorer: &MemBM25Scorer,
     ) -> Vec<FtsEntry> {
+        if self.flattened_sub_docs {
+            return self.search_json_nodes(&st.snapshot(), query_tokens, operator, scorer, true);
+        }
         if operator == Operator::And && has_grouped_terms(query_tokens) {
             let mut result_map: Option<HashMap<DocumentKey, f32>> = None;
             for group in query_position_groups(query_tokens, false) {
@@ -2959,7 +3045,24 @@ impl FtsMemIndex {
             |_, sources, limit| {
                 let mut candidates = BTreeSet::new();
                 for &source in sources {
-                    let distance = fuzziness.unwrap_or_else(|| auto_fuzziness(source));
+                    let (distance, prefix_length) = if self.flattened_sub_docs {
+                        let fuzzy = lance_index::scalar::inverted::query::fuzzy_term_options(
+                            source,
+                            tokens.token_type(),
+                            Some(JsonTokenizerMode::FlattenedSubDocs),
+                            fuzziness,
+                            prefix_length,
+                        );
+                        (
+                            fuzzy.edit_distance,
+                            fuzzy.exact_prefix.chars().count() as u32,
+                        )
+                    } else {
+                        (
+                            fuzziness.unwrap_or_else(|| auto_fuzziness(source)),
+                            prefix_length,
+                        )
+                    };
                     candidates.extend(
                         self.expand_fuzzy_term(
                             view,
@@ -2992,6 +3095,15 @@ impl FtsMemIndex {
                     .len()
         {
             return Vec::new();
+        }
+        if self.flattened_sub_docs {
+            return self.search_match(
+                view,
+                &expanded,
+                operator,
+                &SearchOptions::new().with_include_tail(include_tail),
+                RowPosition::MAX,
+            );
         }
         match operator {
             Operator::And => self.search_groups_and(view, groups, include_tail),
@@ -3165,18 +3277,7 @@ impl FtsMemIndex {
                 ..
             } => {
                 let tokens = self.analyze_for_search(query);
-                let operator = self.effective_match_operator(&tokens, *operator);
-                let mut options = options.clone();
-                if self.flattened_sub_docs {
-                    options.limit = None;
-                }
-                let mut results = self.collapse_sub_docs(self.search_match(
-                    view,
-                    &tokens,
-                    operator,
-                    &options,
-                    max_visible,
-                ));
+                let mut results = self.search_match(view, &tokens, *operator, options, max_visible);
                 apply_boost(&mut results, *boost);
                 results
             }
@@ -3184,7 +3285,7 @@ impl FtsMemIndex {
                 query, slop, boost, ..
             } => {
                 let tokens = self.analyze_for_search(query);
-                let mut results = self.collapse_sub_docs(self.search_phrase_tokens(
+                let mut results = self.collapse_phrase_hits(self.search_phrase_tokens(
                     view,
                     &tokens,
                     *slop,
@@ -3203,7 +3304,7 @@ impl FtsMemIndex {
                 ..
             } => {
                 let tokens = self.tokenize_fuzzy_query(query, *fuzziness);
-                let mut results = self.collapse_sub_docs(self.search_fuzzy_tokens(
+                let mut results = self.search_fuzzy_tokens(
                     view,
                     &tokens,
                     *operator,
@@ -3211,7 +3312,7 @@ impl FtsMemIndex {
                     *prefix_length,
                     *max_expansions,
                     options.include_tail,
-                ));
+                );
                 apply_boost(&mut results, *boost);
                 results
             }
@@ -3300,24 +3401,15 @@ impl FtsMemIndex {
         collect_query_tokens(text, tokenizer.get_mut())
     }
 
-    fn effective_match_operator(&self, tokens: &Tokens, operator: Operator) -> Operator {
-        effective_json_query_operator(
-            self.flattened_sub_docs
-                .then_some(JsonTokenizerMode::FlattenedSubDocs),
-            tokens,
-            operator,
-        )
-    }
-
-    fn collapse_sub_docs(&self, entries: Vec<FtsEntry>) -> Vec<FtsEntry> {
+    fn collapse_phrase_hits(&self, entries: Vec<FtsEntry>) -> Vec<FtsEntry> {
         if !self.flattened_sub_docs {
             return entries;
         }
 
-        let mut rows = HashMap::<DocumentKey, FtsEntry>::with_capacity(entries.len());
+        let mut rows = HashMap::<RowPosition, FtsEntry>::with_capacity(entries.len());
         for mut entry in entries {
             entry.doc_index = None;
-            rows.entry(entry.key())
+            rows.entry(entry.row_position)
                 .and_modify(|existing| {
                     if entry.score > existing.score {
                         existing.score = entry.score;
@@ -6096,9 +6188,9 @@ mod tests {
         #[case] is_jsonb: bool,
     ) -> Result<()> {
         let json_text = StringArray::from(vec![
-            Some(r#"{"items":["apple","apple"]}"#),
+            Some(r#"{"items":["apple","apple"],"flags":["on"]}"#),
             Some(r#"{"items":["apple"]}"#),
-            Some(r#"{"items":["apple","apple","apple"]}"#),
+            Some(r#"{"items":["apple","apple","apple","apple"]}"#),
             None,
         ]);
         let (field, values): (Field, ArrayRef) = if is_jsonb {
@@ -6132,8 +6224,16 @@ mod tests {
             FtsMemIndex::try_with_params(0, "json".into(), fts_params(&resolved).params.clone())?;
         index.insert(&batch, 0)?;
         assert_eq!(rows(index.search("items[*],str,apple")), vec![0, 1, 2]);
+        assert_eq!(
+            rows(index.search("items[1],str,apple;flags[0],str,on")),
+            vec![0, 2]
+        );
         index.flush();
         assert_eq!(rows(index.search("items[*],str,apple")), vec![0, 1, 2]);
+        assert_eq!(
+            rows(index.search("items[1],str,apple;flags[0],str,on")),
+            vec![0, 2]
+        );
         assert_eq!(index.flushed_index_version(), 4);
         let store = LanceIndexStore::new(
             Arc::new(ObjectStore::memory()),
@@ -6149,7 +6249,7 @@ mod tests {
         .await?;
         assert_eq!(
             docs.iter().map(|(row_id, _)| *row_id).collect::<Vec<_>>(),
-            vec![0, 0, 1, 2, 2, 2]
+            vec![0, 0, 0, 1, 2, 2, 2, 2]
         );
         assert_eq!(docs.doc_index(0), vec![1, 0]);
         assert_eq!(docs.doc_index(1), vec![2, 0]);

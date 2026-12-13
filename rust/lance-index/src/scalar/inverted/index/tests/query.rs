@@ -1644,6 +1644,52 @@ async fn test_unicode_fuzzy_cap_order_is_independent_of_partition_shape() {
 }
 
 #[tokio::test]
+async fn flattened_json_joins_sizes_and_colors_on_the_same_item() -> Result<()> {
+    let batch = arrow_array::record_batch!(
+        (
+            "doc",
+            Utf8,
+            vec![
+                r#"{"items":[{"sizes":[42],"colors":["white"]},{"sizes":[41],"colors":["red"]}]}"#,
+                r#"{"items":[{"sizes":[42],"colors":["red"]}]}"#,
+            ]
+        ),
+        ("_rowaddr", UInt64, [10, 20])
+    )?;
+    let input = Box::pin(RecordBatchStreamAdapter::new(
+        batch.schema(),
+        stream::iter([Ok(batch)]),
+    ));
+    let store = Arc::new(LanceIndexStore::new(
+        Arc::new(ObjectStore::memory()),
+        object_store::path::Path::from("json-fts"),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    let mut params = InvertedIndexParams::default().lance_tokenizer("json".into());
+    params.json_tokenizer_mode = Some(JsonTokenizerMode::FlattenedSubDocs);
+    InvertedIndexBuilder::new(params)
+        .update(input, store.as_ref(), None)
+        .await?;
+    let index = InvertedIndex::load(store, None, &LanceCache::no_cache()).await?;
+    let tokens = try_collect_query_tokens(
+        "items[*].sizes[*],number,42;items[*].colors[*],str,red",
+        &mut index.tokenizer(),
+    )?;
+    let (rows, _) = index
+        .bm25_search(
+            Arc::new(tokens),
+            Arc::new(FtsSearchParams::new()),
+            Operator::And,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            None,
+        )
+        .await?;
+    assert_eq!(rows, [20]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_json_fuzzy_prefix_keeps_path_and_type_exact() {
     let tmpdir = TempObjDir::default();
     let store = Arc::new(LanceIndexStore::new(
@@ -1869,7 +1915,7 @@ async fn test_fuzzy_candidate_merge_stays_bounded_across_partitions() {
     let params = FtsSearchParams::new().with_fuzziness(Some(1));
     let limit = 2;
     let mut candidates = BTreeSet::new();
-    let automaton = FuzzyAutomaton::new("alphx", &DocType::Text, &params).unwrap();
+    let automaton = FuzzyAutomaton::new("alphx", &DocType::Text, None, &params).unwrap();
 
     index
         .collect_fuzzy_candidates_with_automaton(&automaton, limit, &mut candidates)
