@@ -1344,6 +1344,7 @@ pub async fn flat_bm25_search_stream_with_fuzzy_and_scorer(
     MemBM25Scorer,
     Option<Arc<PreparedBm25Query>>,
 )> {
+    let mode = doc_tokenizer.json_tokenizer_mode();
     // 1. Canonical prepared-query replay (exact or fuzzy, e.g. distributed flat).
     if let Some(prepared) = fuzzy.prepared_query {
         let FlatBm25SearchOptions {
@@ -1495,6 +1496,7 @@ pub async fn flat_bm25_search_stream_with_fuzzy_and_scorer(
             automatons.push(FuzzyAutomaton::new(
                 term,
                 source_tokens.token_type(),
+                mode,
                 &fuzzy_params,
             )?);
         }
