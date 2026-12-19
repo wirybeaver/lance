@@ -285,6 +285,18 @@ pub async fn read_manifest_indexes(
             other => other?,
         };
 
+        let has_features = section
+            .indices
+            .iter()
+            .any(|index| index.index_feature_flags != 0);
+        if has_features
+            != (manifest.reader_feature_flags & crate::feature_flags::FLAG_INDEX_FEATURE_FLAGS != 0)
+        {
+            return Err(Error::corrupt_file_named(
+                "manifest",
+                "index feature flags disagree with the manifest",
+            ));
+        }
         let contract = CoveringContract::of(manifest);
         let indices = section
             .indices

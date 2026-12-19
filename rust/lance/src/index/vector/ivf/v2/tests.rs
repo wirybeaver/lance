@@ -4784,6 +4784,7 @@ pub async fn build_legacy_v1_segment(
         fragment_bitmap: Some(fragments.into_iter().collect()),
         index_details: Some(Arc::new(vector_index_details_default())),
         index_version: IndexType::Vector.version(),
+        index_feature_flags: 0,
         created_at: Some(chrono::Utc::now()),
         base_id: None,
         files: None,

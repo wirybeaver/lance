@@ -268,6 +268,7 @@ mod tests {
             fragment_bitmap,
             index_details: None,
             index_version: 0,
+            index_feature_flags: 0,
             created_at: None,
             base_id: None,
             files: None,

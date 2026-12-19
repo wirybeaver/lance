@@ -935,6 +935,7 @@ fn opaque_segment(name: &str, fragment_bitmap: Option<RoaringBitmap>) -> IndexMe
             value: vec![0x91, 0xff, 1],
         })),
         index_version: 73,
+        index_feature_flags: 0,
         created_at: None,
         base_id: None,
         files: Some(vec![IndexFile {

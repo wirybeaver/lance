@@ -384,7 +384,13 @@ pub(crate) async fn open_index_proto(reader: &dyn Reader) -> Result<pb::Index> {
 /// per hidden index per query for as long as the dataset carries one.
 pub(crate) fn warn_about_unsupported_indices(manifest: &Manifest, indices: &[IndexMetadata]) {
     for idx in indices {
-        if !index_type_is_known(idx) {
+        if !idx.features_supported() {
+            log::warn!(
+                "Index {} requires unsupported features {:#x}, ignoring it",
+                idx.name,
+                idx.index_feature_flags
+            );
+        } else if !index_type_is_known(idx) {
             let type_url = idx
                 .index_details
                 .as_ref()

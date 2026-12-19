@@ -100,6 +100,9 @@ pub struct IndexMetadata {
     /// The index version.
     pub index_version: i32,
 
+    /// Required capabilities for this segment, independent of its version.
+    pub index_feature_flags: u64,
+
     /// Timestamp when the index was created
     ///
     /// This field is optional for backward compatibility. For existing indices created before
@@ -299,6 +302,11 @@ pub fn index_details_are_row_addrs(details: &prost_types::Any, index_version: i3
 }
 
 impl IndexMetadata {
+    /// Whether the client understands all capabilities declared by this segment.
+    pub fn features_supported(&self) -> bool {
+        self.index_feature_flags == 0
+    }
+
     /// Returns the run-optimized serialized size of this fragment bitmap.
     ///
     /// Fragment bitmaps are run-optimized before they are persisted. This method
@@ -501,6 +509,7 @@ impl IndexMetadata {
     ///     fragment_bitmap: None,
     ///     index_details: None,
     ///     index_version: 0,
+    ///     index_feature_flags: 0,
     ///     created_at: None,
     ///     base_id: None,
     ///     files: None,
@@ -535,6 +544,7 @@ impl IndexMetadata {
     ///     fragment_bitmap: None,
     ///     index_details: None,
     ///     index_version: 0,
+    ///     index_feature_flags: 0,
     ///     created_at: None,
     ///     base_id: None,
     ///     files: None,
@@ -856,18 +866,6 @@ impl IndexMetadata {
             ));
         }
 
-        // Zero means the segment needs nothing beyond its details type and
-        // index version. Refusing a nonzero word here rather than dropping it
-        // keeps this build from rewriting the segment without its declared
-        // requirements, should one reach it past the manifest-level fence.
-        if proto.index_feature_flags != 0 {
-            return Err(Error::not_supported(format!(
-                "index segment declares index feature flags {:#x}, which this build does not \
-                 check yet",
-                proto.index_feature_flags
-            )));
-        }
-
         Ok(Self {
             uuid: proto.uuid.as_ref().map(Uuid::try_from).ok_or_else(|| {
                 Error::invalid_input("uuid field does not exist in Index metadata".to_string())
@@ -879,6 +877,7 @@ impl IndexMetadata {
             fragment_bitmap,
             index_details: proto.index_details.map(Arc::new),
             index_version: proto.index_version.unwrap_or_default(),
+            index_feature_flags: proto.index_feature_flags,
             created_at,
             base_id: proto.base_id,
             files,
@@ -942,9 +941,7 @@ impl From<&IndexMetadata> for pb::IndexMetadata {
             base_id: idx.base_id,
             files,
             local_fragment_aliases: Default::default(),
-            // No segment this build produces declares requirements, and
-            // `from_manifest_proto` refuses one that does.
-            index_feature_flags: 0,
+            index_feature_flags: idx.index_feature_flags,
         }
     }
 }
@@ -1066,6 +1063,7 @@ mod tests {
             fragment_bitmap: Some(bitmap.clone()),
             index_details: None,
             index_version: 1,
+            index_feature_flags: 0,
             created_at: None,
             base_id: None,
             files: None,
@@ -1130,19 +1128,14 @@ mod tests {
     }
 
     #[test]
-    fn test_index_metadata_rejects_index_feature_flags() {
-        let mut proto = pb::IndexMetadata::from(&index_metadata_with(vec![0], vec![]));
-        assert_eq!(proto.index_feature_flags, 0);
-        proto.index_feature_flags = 1;
-        let decoded = pb::IndexMetadata::decode(proto.encode_to_vec().as_slice()).unwrap();
-        assert_eq!(decoded.index_feature_flags, 1);
-
-        let err = IndexMetadata::try_from(decoded).unwrap_err();
-        assert!(matches!(err, Error::NotSupported { .. }), "got: {err:?}");
-        assert!(
-            err.to_string().contains("index feature flags"),
-            "got: {err}"
-        );
+    fn unknown_index_features_survive_round_trip() {
+        let mut index = index_metadata_with(vec![0], vec![]);
+        index.index_feature_flags = 1 << 63;
+        let proto = pb::IndexMetadata::from(&index);
+        assert_eq!(proto.index_feature_flags, 1 << 63);
+        let decoded = IndexMetadata::try_from(proto).unwrap();
+        assert_eq!(decoded.index_feature_flags, index.index_feature_flags);
+        assert!(!decoded.features_supported());
     }
 
     #[test]
@@ -1177,6 +1170,7 @@ mod tests {
             fragment_bitmap: None,
             index_details: None,
             index_version: 0,
+            index_feature_flags: 0,
             created_at: None,
             base_id: None,
             files: None,
@@ -1222,6 +1216,7 @@ mod tests {
                 fragment_bitmap: Some(RoaringBitmap::from_iter([1, 2, 3])),
                 index_details: None,
                 index_version: 1,
+                index_feature_flags: 0,
                 created_at: None,
                 base_id: None,
                 files: Some(vec![IndexFile {
@@ -1241,6 +1236,7 @@ mod tests {
                 fragment_bitmap: None,
                 index_details: None,
                 index_version: 2,
+                index_feature_flags: 0,
                 created_at: None,
                 base_id: Some(7),
                 files: None,
@@ -1527,6 +1523,7 @@ mod tests {
             fragment_bitmap: None,
             index_details: None,
             index_version: 0,
+            index_feature_flags: 0,
             created_at: None,
             base_id: None,
             files: None,

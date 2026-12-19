@@ -311,7 +311,7 @@ pub(crate) fn index_metadata_to_java<'a>(
     // Create Index object
     Ok(env.new_object(
         "org/lance/index/Index",
-        "(Ljava/util/UUID;Ljava/util/List;Ljava/util/List;Ljava/lang/String;JLjava/util/List;[BILjava/time/Instant;Ljava/lang/Integer;Ljava/lang/Long;Ljava/util/List;Lorg/lance/index/IndexType;Ljava/lang/Long;Ljava/util/Map;)V",
+        "(Ljava/util/UUID;Ljava/util/List;Ljava/util/List;Ljava/lang/String;JLjava/util/List;[BIJLjava/time/Instant;Ljava/lang/Integer;Ljava/lang/Long;Ljava/util/List;Lorg/lance/index/IndexType;Ljava/lang/Long;Ljava/util/Map;)V",
         &[
             JValue::Object(&uuid),
             JValue::Object(&fields),
@@ -321,6 +321,7 @@ pub(crate) fn index_metadata_to_java<'a>(
             JValue::Object(&fragments),
             JValue::Object(&index_details),
             JValue::Int(index_meta.index_version),
+            JValue::Long(index_meta.index_feature_flags as i64),
             JValue::Object(&created_at),
             JValue::Object(&base_id),
             JValue::Object(&size_bytes),
@@ -483,6 +484,7 @@ mod tests {
             fragment_bitmap: None,
             index_details: None,
             index_version: 0,
+            index_feature_flags: 0,
             created_at: None,
             base_id: None,
             files: None,

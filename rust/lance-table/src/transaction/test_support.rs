@@ -46,6 +46,7 @@ pub fn sample_index_metadata(name: &str) -> IndexMetadata {
         fragment_bitmap: Some([0].into_iter().collect()),
         index_details: None,
         index_version: 1,
+        index_feature_flags: 0,
         created_at: Some(Utc::now()),
         base_id: None,
         files: None,
