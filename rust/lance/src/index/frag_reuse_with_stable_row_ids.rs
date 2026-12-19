@@ -292,6 +292,7 @@ mod tests {
             fragment_bitmap: Some(RoaringBitmap::from_iter([0])),
             index_details: details.map(Arc::new),
             index_version,
+            index_feature_flags: 0,
             created_at: None,
             base_id: None,
             files: None,

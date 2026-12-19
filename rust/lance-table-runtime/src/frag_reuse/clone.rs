@@ -352,6 +352,7 @@ pub async fn relocate_tagged_entry_for_clone(
                 value: details_value,
             })),
             index_version: entry.index_version,
+            index_feature_flags: 0,
             created_at: entry.created_at,
             // The relocated entry lives in the clone.
             base_id: None,

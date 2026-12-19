@@ -1457,6 +1457,7 @@ async fn test_historical_index_without_bitmap_still_collects_seed_positions() {
         fragment_bitmap: Some(RoaringBitmap::from_iter([0u32])),
         index_details: Some(Arc::new(legacy_details)),
         index_version: 0,
+        index_feature_flags: 0,
         created_at: Some(chrono::Utc::now()),
         base_id: None,
         files: Some(index_files_to_table(vec![index_file])),

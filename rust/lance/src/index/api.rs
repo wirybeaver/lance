@@ -268,6 +268,7 @@ impl IndexSegment {
             fragment_bitmap: Some(self.fragment_bitmap),
             index_details: Some(self.index_details),
             index_version: self.index_version,
+            index_feature_flags: 0,
             created_at: None,
             base_id: None,
             files,
@@ -285,6 +286,12 @@ impl IntoIndexSegment for IndexSegment {
 
 impl IntoIndexSegment for IndexMetadata {
     fn into_index_segment(self) -> Result<IndexSegment> {
+        if !self.features_supported() {
+            return Err(Error::not_supported(format!(
+                "cannot rebuild index {} with unknown features",
+                self.uuid
+            )));
+        }
         let fragment_bitmap = self.fragment_bitmap.ok_or_else(|| {
             Error::invalid_input(format!(
                 "CreateIndex: segment {} is missing fragment coverage",
@@ -626,6 +633,7 @@ mod tests {
                 value: vec![1, 2, 3],
             })),
             index_version: 5,
+            index_feature_flags: 0,
             created_at: None,
             base_id: None,
             files: None,
@@ -684,6 +692,7 @@ mod tests {
                 value: vec![],
             })),
             index_version: 0,
+            index_feature_flags: 0,
             created_at: None,
             base_id: None,
             files: None,

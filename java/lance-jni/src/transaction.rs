@@ -760,6 +760,7 @@ impl FromJObjectWithEnv<IndexMetadata> for JObject<'_> {
             fragment_bitmap,
             index_details,
             index_version,
+            index_feature_flags: env.get_field(self, "indexFeatureFlags", "J")?.j()? as u64,
             created_at,
             base_id,
             files,

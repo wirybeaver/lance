@@ -38,6 +38,7 @@ public class Index {
   private final List<Integer> fragments;
   private final byte[] indexDetails;
   private final int indexVersion;
+  private final long indexFeatureFlags;
   private final Instant createdAt;
   private final Integer baseId;
   private final Long sizeBytes;
@@ -55,6 +56,7 @@ public class Index {
       List<Integer> fragments,
       byte[] indexDetails,
       int indexVersion,
+      long indexFeatureFlags,
       Instant createdAt,
       Integer baseId,
       Long sizeBytes,
@@ -75,6 +77,7 @@ public class Index {
     this.fragments = fragments;
     this.indexDetails = indexDetails;
     this.indexVersion = indexVersion;
+    this.indexFeatureFlags = indexFeatureFlags;
     this.createdAt = createdAt;
     this.baseId = baseId;
     boolean hasFiles = files != null && !files.isEmpty();
@@ -194,6 +197,11 @@ public class Index {
     return indexVersion;
   }
 
+  /** Returns the capability bits required to use this segment. */
+  public long getIndexFeatureFlags() {
+    return indexFeatureFlags;
+  }
+
   /**
    * Get the creation time of the index.
    *
@@ -244,6 +252,7 @@ public class Index {
     Index index = (Index) o;
     return datasetVersion == index.datasetVersion
         && indexVersion == index.indexVersion
+        && indexFeatureFlags == index.indexFeatureFlags
         && Objects.equals(uuid, index.uuid)
         && Objects.equals(fields, index.fields)
         && Objects.equals(coveringFields, index.coveringFields)
@@ -269,6 +278,7 @@ public class Index {
             name,
             datasetVersion,
             indexVersion,
+            indexFeatureFlags,
             createdAt,
             baseId,
             sizeBytes,
@@ -290,6 +300,7 @@ public class Index {
         .add("name", name)
         .add("datasetVersion", datasetVersion)
         .add("indexVersion", indexVersion)
+        .add("indexFeatureFlags", indexFeatureFlags)
         .add("indexType", indexType)
         .add("createdAt", createdAt)
         .add("baseId", baseId)
@@ -319,6 +330,7 @@ public class Index {
     private List<Integer> fragments;
     private byte[] indexDetails;
     private int indexVersion;
+    private long indexFeatureFlags;
     private Instant createdAt;
     private Integer baseId;
     private Long sizeBytes;
@@ -361,6 +373,11 @@ public class Index {
 
     public Builder indexDetails(byte[] indexDetails) {
       this.indexDetails = indexDetails;
+      return this;
+    }
+
+    public Builder indexFeatureFlags(long indexFeatureFlags) {
+      this.indexFeatureFlags = indexFeatureFlags;
       return this;
     }
 
@@ -419,6 +436,7 @@ public class Index {
           fragments,
           indexDetails,
           indexVersion,
+          indexFeatureFlags,
           createdAt,
           baseId,
           sizeBytes,

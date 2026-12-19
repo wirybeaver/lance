@@ -140,6 +140,9 @@ pub(crate) async fn remap_index(
         .await?
         .ok_or_else(|| Error::index(format!("Index with id {} does not exist", index_id)))?;
     let matched = &matched;
+    if !matched.features_supported() {
+        return Ok(RemapResult::Drop);
+    }
 
     // Corrupt metadata fails closed before anything else: a declaration that
     // breaks the covering rules cannot be reasoned about at all, and the

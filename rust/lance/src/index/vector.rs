@@ -2853,6 +2853,7 @@ pub async fn initialize_vector_index(
         fragment_bitmap,
         index_details: source_index.index_details.clone(),
         index_version: source_index.index_version,
+        index_feature_flags: 0,
         created_at: Some(chrono::Utc::now()),
         base_id: None,
         files: Some(summary.files),

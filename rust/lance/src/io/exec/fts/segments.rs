@@ -867,6 +867,7 @@ mod tests {
                 value: Vec::new(),
             })),
             index_version,
+            index_feature_flags: 0,
             created_at: None,
             base_id: None,
             files: None,
