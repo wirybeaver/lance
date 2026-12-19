@@ -241,6 +241,7 @@ impl ApplyState<'_> {
                 },
             })),
             index_version,
+            index_feature_flags: 0,
             created_at: Some(chrono::Utc::now()),
             base_id: None,
             // A stable partition's row map lives in its own directory, named by

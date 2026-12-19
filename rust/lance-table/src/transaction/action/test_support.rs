@@ -442,6 +442,7 @@ pub(super) mod frag_reuse {
             fragment_bitmap: Some(fragment_bitmap),
             index_details: Some(Arc::new(details)),
             index_version,
+            index_feature_flags: 0,
             created_at: None,
             base_id: None,
             files: None,

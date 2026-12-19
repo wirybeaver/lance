@@ -206,6 +206,7 @@ pub async fn build_frag_reuse_index_metadata(
         fragment_bitmap: Some(new_fragment_bitmap),
         index_details: Some(Arc::new(prost_types::Any::from_msg(&proto)?)),
         index_version: index_meta.map_or(0, |index_meta| index_meta.index_version),
+        index_feature_flags: 0,
         created_at: Some(chrono::Utc::now()),
         base_id: None,
         // Fragment reuse index is inline (no files)
@@ -455,6 +456,7 @@ pub async fn frag_reuse_entry_appending(
         fragment_bitmap: Some(fragment_bitmap),
         index_details: Some(Arc::new(details)),
         index_version: 1,
+        index_feature_flags: 0,
         created_at: Some(chrono::Utc::now()),
         base_id: None,
         files: None,
@@ -511,6 +513,7 @@ pub async fn build_tagged_frag_reuse_entry(
             value: details_value,
         })),
         index_version: 1,
+        index_feature_flags: 0,
         created_at: Some(chrono::Utc::now()),
         base_id: None,
         // The row-map files live in their own directories referenced from the

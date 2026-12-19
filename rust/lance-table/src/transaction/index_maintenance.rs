@@ -972,6 +972,12 @@ impl Transaction {
 
             let mut old_fragment_bitmap = RoaringBitmap::new();
             for (_, source) in &source_indices {
+                if !source.features_supported() {
+                    return Err(Error::not_supported(format!(
+                        "cannot rewrite index {} with unknown features",
+                        source.uuid
+                    )));
+                }
                 old_fragment_bitmap |= source.fragment_bitmap.as_ref().ok_or_else(|| {
                     Error::invalid_input(format!(
                         "Cannot rewrite index {} which did not store fragment bitmap",
@@ -2279,6 +2285,7 @@ mod tests {
             fragment_bitmap,
             index_details,
             index_version: 1,
+            index_feature_flags: 0,
             created_at: None,
             base_id: None,
             files: None,
@@ -2345,6 +2352,7 @@ mod tests {
                 value: vec![],
             })),
             index_version: 1,
+            index_feature_flags: 0,
             created_at: None,
             base_id: None,
             files: None,

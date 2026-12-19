@@ -222,6 +222,7 @@ async fn remap_index(dataset: &mut Dataset, index_id: &Uuid) -> Result<()> {
             fragment_bitmap: bitmap_after_remap,
             index_details: curr_index_meta.index_details.clone(),
             index_version: curr_index_meta.index_version,
+            index_feature_flags: 0,
             created_at: curr_index_meta.created_at,
             base_id: curr_index_meta.base_id,
             files: curr_index_meta.files.clone(),
@@ -237,6 +238,7 @@ async fn remap_index(dataset: &mut Dataset, index_id: &Uuid) -> Result<()> {
             fragment_bitmap: bitmap_after_remap,
             index_details: Some(Arc::new(remapped_index.index_details)),
             index_version: remapped_index.index_version as i32,
+            index_feature_flags: 0,
             created_at: curr_index_meta.created_at,
             base_id: None,
             files: remapped_index.files,
@@ -936,6 +938,7 @@ async fn remap_index_tagged(dataset: &mut Dataset, index_id: &Uuid) -> Result<()
             fragment_bitmap: Some(coverage),
             index_details: curr_index_meta.index_details.clone(),
             index_version: curr_index_meta.index_version,
+            index_feature_flags: 0,
             created_at: curr_index_meta.created_at,
             // The files are reused as-is; for a segment inherited through a
             // shallow clone they live in the source base, so the storage
@@ -956,6 +959,7 @@ async fn remap_index_tagged(dataset: &mut Dataset, index_id: &Uuid) -> Result<()
             fragment_bitmap: Some(coverage),
             index_details: Some(Arc::new(remapped_index.index_details)),
             index_version: remapped_index.index_version as i32,
+            index_feature_flags: 0,
             created_at: curr_index_meta.created_at,
             base_id: None,
             files: remapped_index.files,

@@ -142,6 +142,7 @@ fn test_merged_covered_metadata_is_committable() {
         fragment_bitmap: Some(RoaringBitmap::from_iter([0u32])),
         index_details: None,
         index_version: 0,
+        index_feature_flags: 0,
         created_at: None,
         base_id: None,
         files: None,
