@@ -423,6 +423,32 @@ def test_lsm_element_search_preserves_coordinates_after_flush(tmp_path):
     )
 
 
+def test_mem_wal_json_match_preserves_array_position(tmp_path):
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64(), nullable=False, metadata=_PK_META),
+            pa.field("doc", pa.json_()),
+        ]
+    )
+    rows = pa.table(
+        {
+            "id": [0, 1, 2],
+            "doc": ['{"a":["red"]}', '{"a":["blue","red"]}', '{"a":["red"]}'],
+        },
+        schema=schema,
+    )
+    ds = lance.write_dataset(rows.slice(0, 1), tmp_path)
+    ds.create_scalar_index(
+        "doc", "INVERTED", name="fts", json_tokenizer_mode="flattened_sub_docs"
+    )
+    ds.initialize_mem_wal(maintained_indexes=["fts"], unsharded=True)
+    with ds.mem_wal_writer(str(uuid.uuid4())) as writer:
+        writer.put(rows.slice(1))
+        query = MatchQuery("a[0],str,red", "doc")
+        hits = writer.lsm_scanner().project(["id"]).full_text_search(query).to_table()
+        assert sorted(hits["id"].to_pylist()) == [0, 2]
+
+
 @pytest.mark.parametrize("column", ["_score", "_doc_index"])
 def test_lsm_fts_filter_on_column_added_after_flush(tmp_path, column):
     coordinates = pa.list_(pa.field("item", pa.uint32(), nullable=False))

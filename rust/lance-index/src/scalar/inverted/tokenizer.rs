@@ -266,7 +266,7 @@ pub struct InvertedIndexParams {
 
     /// JSON document boundaries. An omitted mode means `SingleDocument` for both
     /// new and existing indices.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) json_tokenizer_mode: Option<JsonTokenizerMode>,
 
     /// Total memory limit in MiB for the build stage.
@@ -890,6 +890,19 @@ impl InvertedIndexParams {
         self
     }
 
+    /// Select how a JSON index groups array elements. Defaults to one document per row.
+    ///
+    /// ```
+    /// use lance_index::scalar::InvertedIndexParams;
+    /// use lance_index::scalar::inverted::document_tokenizer::JsonTokenizerMode;
+    ///
+    /// let params = InvertedIndexParams::default().json_tokenizer_mode(JsonTokenizerMode::FlattenedSubDocs);
+    /// ```
+    pub fn json_tokenizer_mode(mut self, mode: JsonTokenizerMode) -> Self {
+        self.json_tokenizer_mode = Some(mode);
+        self
+    }
+
     /// Set the logical FTS document boundary.
     pub fn document_granularity(mut self, document_granularity: DocumentGranularity) -> Self {
         self.document_granularity = document_granularity;
@@ -1334,16 +1347,17 @@ impl InvertedIndexParams {
     /// profile when one was supplied, so the code-option diagnostic can name a
     /// field the caller can actually change without creating a profile conflict.
     fn validate(&self, explicit_analyzer: Option<&str>) -> Result<()> {
-        if self.json_tokenizer_mode.is_some()
+        if let Some(mode) = self.json_tokenizer_mode
             && (self
                 .lance_tokenizer
                 .as_deref()
                 .is_some_and(|name| name != "json")
                 || self.document_granularity.is_list_element())
         {
-            return Err(Error::invalid_input(
-                "json_tokenizer_mode requires a JSON tokenizer with ROW document granularity",
-            ));
+            return Err(Error::invalid_input(format!(
+                "json_tokenizer_mode requires a JSON tokenizer with ROW document granularity, got mode '{}'",
+                mode.as_ref()
+            )));
         }
         validate_block_size(self.block_size)?;
         // These four options change the code tokenizer's emitted stream, so no
