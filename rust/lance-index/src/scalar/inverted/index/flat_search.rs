@@ -2,6 +2,9 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use crate::scalar::inverted::collapse_scored_rows;
+use crate::scalar::inverted::json_match::JsonMatch;
+use lance_tokenizer::TokenStream;
 
 pub fn doc_index_storage_column(rank: usize) -> String {
     format!("{DOC_INDEX_STORAGE_PREFIX}{rank}")
@@ -113,9 +116,14 @@ pub(super) fn do_flat_full_text_search_list<ListOffset: OffsetSizeTrait>(
                     .join(" ");
                 document_matches_flat_query(&document, &mut tokenizer, &query_tokens, phrase_slop)?
             } else {
-                iter_str_array(elements.as_ref())
-                    .flatten()
-                    .any(|element| has_query_token(element, &mut tokenizer, &query_tokens))
+                let mut matches = false;
+                for element in iter_str_array(elements.as_ref()).flatten() {
+                    if document_matches_flat_query(element, &mut tokenizer, &query_tokens, None)? {
+                        matches = true;
+                        break;
+                    }
+                }
+                matches
             };
             if matches {
                 results.push(row_id_array.value(i));
@@ -133,32 +141,43 @@ pub(super) fn document_matches_flat_query(
     phrase_slop: Option<u32>,
 ) -> Result<bool> {
     let Some(slop) = phrase_slop else {
-        return Ok(has_query_token(document, tokenizer, query_tokens));
+        return document_matches_query(document, tokenizer, query_tokens, Operator::Or);
     };
 
-    let mut document_positions = (0..query_tokens.len())
-        .map(|_| Vec::new())
-        .collect::<Vec<_>>();
-    let mut stream = tokenizer.token_stream_for_doc(document);
-    while let Some(token) = stream.next() {
-        let position = u32::try_from(token.position).map_err(|_| {
-            Error::invalid_input(format!(
-                "flat FTS token position exceeds u32: {}",
-                token.position
-            ))
-        })?;
-        for (query_index, positions) in document_positions.iter_mut().enumerate() {
-            if query_tokens.get_token(query_index) == token.text {
-                positions.push(position);
+    let groups = query_position_groups(query_tokens, true);
+    let mut matched = false;
+    visit_documents(tokenizer.as_mut(), document, |stream, _| {
+        let mut positions = vec![Vec::new(); query_tokens.len()];
+        while let Some(token) = stream.next() {
+            for &index in query_tokens.token_indices(&token.text) {
+                positions[index].push(u32::try_from(token.position).map_err(|_| {
+                    Error::invalid_input(format!(
+                        "flat FTS token position exceeds u32: {}",
+                        token.position
+                    ))
+                })?);
             }
         }
+        matched |= phrase_matches_positions(query_tokens, &groups, &positions, slop);
+        Ok(())
+    })?;
+    Ok(matched)
+}
+
+fn visit_documents(
+    tokenizer: &mut dyn LanceTokenizer,
+    text: &str,
+    mut visit: impl FnMut(&mut dyn TokenStream, Option<[u32; 2]>) -> Result<()>,
+) -> Result<()> {
+    if tokenizer.json_tokenizer_mode() == Some(JsonTokenizerMode::FlattenedSubDocs) {
+        for node in tokenizer.documents_with_parents(text)? {
+            let ids = [node.id, node.parent];
+            visit(&mut node.into_token_stream(), Some(ids))?;
+        }
+        Ok(())
+    } else {
+        visit(&mut tokenizer.token_stream_for_doc(text), None)
     }
-    Ok(phrase_matches_positions(
-        query_tokens,
-        &query_position_groups(query_tokens, true),
-        &document_positions,
-        slop,
-    ))
 }
 
 pub(super) const FLAT_ALL_TOKENS_COL: &str = "all_tokens";
@@ -240,6 +259,8 @@ pub(super) fn tokenize_and_count(
     phrase_slop: Option<u32>,
 ) -> SendableRecordBatchStream {
     let discount_overlaps = tokenizer.discount_overlaps();
+    let parent_links = tokenizer.json_tokenizer_mode() == Some(JsonTokenizerMode::FlattenedSubDocs)
+        && phrase_slop.is_none();
     let mut output_fields: Vec<Arc<Field>> = vec![ROW_ID_SCHEMA.fields()[0].clone()];
     output_fields.extend((0..coordinate_rank).map(|rank| {
         Arc::new(Field::new(
@@ -262,9 +283,13 @@ pub(super) fn tokenize_and_count(
     if phrase_slop.is_some() {
         output_fields.push(FLAT_PHRASE_MATCH_FIELD.clone());
     }
+    if parent_links {
+        for name in ["json_node", "json_parent"] {
+            output_fields.push(Arc::new(Field::new(name, DataType::UInt32, false)));
+        }
+    }
     let output_schema = Arc::new(Schema::new(output_fields));
     let output_schema_clone = output_schema.clone();
-    let query_token_indices = Arc::new(query_token_indices(query_tokens.as_ref()));
     let query_groups = Arc::new(query_position_groups(
         query_tokens.as_ref(),
         phrase_slop.is_some(),
@@ -274,7 +299,6 @@ pub(super) fn tokenize_and_count(
             let mut tokenizer = tokenizer.box_clone();
             let output_schema = output_schema.clone();
             let query_tokens = query_tokens.clone();
-            let query_token_indices = query_token_indices.clone();
             let query_groups = query_groups.clone();
             let elapsed_compute = elapsed_compute.clone();
             spawn_cpu(move || {
@@ -301,103 +325,82 @@ pub(super) fn tokenize_and_count(
                 let mut doc_indices = (0..coordinate_rank)
                     .map(|_| UInt32Builder::with_capacity(batch.num_rows()))
                     .collect::<Vec<_>>();
+                let mut json_nodes = UInt32Builder::new();
+                let mut json_parents = UInt32Builder::new();
                 let mut all_token_counts = UInt64Builder::with_capacity(batch.num_rows());
                 let mut query_token_counts = FixedSizeListBuilder::with_capacity(
                     UInt64Builder::with_capacity(batch.num_rows() * query_tokens.len()),
                     query_tokens.len() as i32,
                     batch.num_rows(),
                 );
-                let mut temp_query_token_counts = Vec::with_capacity(query_tokens.len());
+                let mut temp_query_token_counts = vec![0u64; query_tokens.len()];
                 let mut temp_query_positions = (0..query_tokens.len())
                     .map(|_| Vec::new())
                     .collect::<Vec<_>>();
                 let mut phrase_matches = phrase_slop
                     .map(|_| BooleanBuilder::with_capacity(batch.num_rows()));
-                let mut count_text = |doc: &str,
-                                      temp_query_token_counts: &mut Vec<u64>|
-                 -> DataFusionResult<(u64, bool)> {
-                    for positions in &mut temp_query_positions {
-                        positions.clear();
+                let mut append_counts = |row_index: usize, row_id: u64, length: u64, counts: &[u64], phrase_match: bool| {
+                    row_ids.append_value(row_id);
+                    for (builder, input) in doc_indices.iter_mut().zip(&input_doc_indices) {
+                        builder.append_value(input.value(row_index));
                     }
-                    let mut stream = tokenizer.token_stream_for_doc(doc);
-                    let mut all_tokens = 0;
-                    let mut last_position = None;
-                    while let Some(token) = stream.next() {
-                        if !discount_overlaps || last_position != Some(token.position) {
-                            all_tokens += 1;
+                    all_token_counts.append_value(length);
+                    query_token_counts.values().append_slice(counts);
+                    query_token_counts.append(true);
+                    if let Some(builder) = phrase_matches.as_mut() {
+                        builder.append_value(phrase_match);
+                    }
+                };
+                let mut append_doc = |row_index: usize, row_id: u64, doc: Option<&str>| -> DataFusionResult<()> {
+                    let Some(doc) = doc else {
+                        if coordinate_rank > 0 {
+                            temp_query_token_counts.fill(0);
+                            append_counts(row_index, row_id, 0, &temp_query_token_counts, false);
                         }
-                        last_position = Some(token.position);
-                        if let Some(token_indices) = query_token_indices.get(&token.text) {
-                            for token_index in token_indices {
-                                temp_query_token_counts[*token_index] += 1;
+                        return Ok(());
+                    };
+                    visit_documents(tokenizer.as_mut(), doc, |stream, node| {
+                        temp_query_token_counts.fill(0);
+                        for positions in &mut temp_query_positions {
+                            positions.clear();
+                        }
+                        let mut all_tokens = 0;
+                        let mut last_position = None;
+                        while let Some(token) = stream.next() {
+                            if !discount_overlaps || last_position != Some(token.position) {
+                                all_tokens += 1;
+                            }
+                            last_position = Some(token.position);
+                            for &index in query_tokens.token_indices(&token.text) {
+                                temp_query_token_counts[index] += 1;
                                 if phrase_slop.is_some() {
-                                    temp_query_positions[*token_index].push(
-                                        u32::try_from(token.position).map_err(|_| {
-                                            datafusion_common::DataFusionError::Execution(format!(
-                                                "flat FTS token position exceeds u32: {}",
-                                                token.position
-                                            ))
-                                        })?,
-                                    );
+                                    temp_query_positions[index].push(u32::try_from(token.position).map_err(|_| {
+                                        Error::invalid_input(format!("flat FTS token position exceeds u32: {}", token.position))
+                                    })?);
                                 }
                             }
                         }
-                    }
-                    let matches = phrase_slop.is_none_or(|slop| {
-                        phrase_matches_positions(
-                            query_tokens.as_ref(),
-                            &query_groups,
-                            &temp_query_positions,
-                            slop,
-                        )
-                    });
-                    Ok((all_tokens, matches))
-                };
-                let mut append_counts = |row_index: usize,
-                                         row_id: u64,
-                                         all_tokens: u64,
-                                         temp_query_token_counts: &[u64],
-                                         phrase_match: bool|
-                 -> DataFusionResult<()> {
-                        row_ids.append_value(row_id);
-                        for (builder, input) in
-                            doc_indices.iter_mut().zip(input_doc_indices.iter())
-                        {
-                            builder.append_value(input.value(row_index));
-                        }
-                        all_token_counts.append_value(all_tokens);
-                        for count in temp_query_token_counts.iter().copied() {
-                            query_token_counts.values().append_value(count);
-                        }
-                        query_token_counts.append(true);
-                        if let Some(builder) = phrase_matches.as_mut() {
-                            builder.append_value(phrase_match);
+                        if coordinate_rank > 0 || all_tokens > 0 {
+                            if let Some([id, parent]) = node && parent_links {
+                                json_nodes.append_value(id);
+                                json_parents.append_value(parent);
+                            }
+                            let phrase_match = phrase_slop.is_none_or(|slop| {
+                                phrase_matches_positions(&query_tokens, &query_groups, &temp_query_positions, slop)
+                            });
+                            append_counts(row_index, row_id, all_tokens, &temp_query_token_counts, phrase_match);
                         }
                         Ok(())
-                    };
+                    })?;
+                    Ok(())
+                };
                 match batch.column(doc_col_idx).data_type() {
                     DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
                         let doc_iter = iter_str_array(batch.column(doc_col_idx));
                         for (row_index, (doc, row_id)) in
                             doc_iter.zip(row_id_array.values().iter()).enumerate()
                         {
-                            temp_query_token_counts.clear();
-                            temp_query_token_counts
-                                .extend(std::iter::repeat_n(0, query_tokens.len()));
-
-                            let (all_tokens, phrase_match) = match doc {
-                                Some(doc) => count_text(doc, &mut temp_query_token_counts)?,
-                                None => (0, false),
-                            };
-                            if coordinate_rank > 0 || all_tokens > 0 {
-                                append_counts(
-                                    row_index,
-                                    *row_id,
-                                    all_tokens,
-                                    &temp_query_token_counts,
-                                    phrase_match,
-                                )?;
-                            }
+                            append_doc(row_index, *row_id, doc)?;
                         }
                     }
                     DataType::List(_) => {
@@ -409,14 +412,10 @@ pub(super) fn tokenize_and_count(
                                 ),
                             );
                         }
-                        tokenize_and_count_list::<i32>(
+                        append_list_docs::<i32>(
                             batch.column(doc_col_idx),
                             row_id_array,
-                            &mut count_text,
-                            &mut append_counts,
-                            &mut temp_query_token_counts,
-                            query_tokens.len(),
-                            phrase_slop.is_some(),
+                            &mut append_doc,
                         )?;
                     }
                     DataType::LargeList(_) => {
@@ -428,14 +427,10 @@ pub(super) fn tokenize_and_count(
                                 ),
                             );
                         }
-                        tokenize_and_count_list::<i64>(
+                        append_list_docs::<i64>(
                             batch.column(doc_col_idx),
                             row_id_array,
-                            &mut count_text,
-                            &mut append_counts,
-                            &mut temp_query_token_counts,
-                            query_tokens.len(),
-                            phrase_slop.is_some(),
+                            &mut append_doc,
                         )?;
                     }
                     data_type => {
@@ -462,6 +457,10 @@ pub(super) fn tokenize_and_count(
                 if let Some(mut builder) = phrase_matches {
                     columns.push(Arc::new(builder.finish()) as ArrayRef);
                 }
+                if parent_links {
+                    columns.push(Arc::new(json_nodes.finish()));
+                    columns.push(Arc::new(json_parents.finish()));
+                }
                 let result_batch = RecordBatch::try_new(output_schema, columns)?;
                 if let Some(t) = &elapsed_compute {
                     t.add_duration(start.elapsed());
@@ -474,14 +473,10 @@ pub(super) fn tokenize_and_count(
     Box::pin(RecordBatchStreamAdapter::new(output_schema_clone, batches))
 }
 
-pub(super) fn tokenize_and_count_list<ListOffset: OffsetSizeTrait>(
+pub(super) fn append_list_docs<ListOffset: OffsetSizeTrait>(
     doc_col: &ArrayRef,
     row_id_array: &arrow_array::PrimitiveArray<UInt64Type>,
-    count_text: &mut impl FnMut(&str, &mut Vec<u64>) -> DataFusionResult<(u64, bool)>,
-    append_counts: &mut impl FnMut(usize, u64, u64, &[u64], bool) -> DataFusionResult<()>,
-    temp_query_token_counts: &mut Vec<u64>,
-    query_tokens_len: usize,
-    match_phrase: bool,
+    append_doc: &mut impl FnMut(usize, u64, Option<&str>) -> DataFusionResult<()>,
 ) -> DataFusionResult<()> {
     let doc_array = doc_col.as_list::<ListOffset>();
     match doc_array.value_type() {
@@ -495,35 +490,20 @@ pub(super) fn tokenize_and_count_list<ListOffset: OffsetSizeTrait>(
     }
 
     for i in 0..row_id_array.len() {
-        temp_query_token_counts.clear();
-        temp_query_token_counts.extend(std::iter::repeat_n(0, query_tokens_len));
-        let mut all_tokens = 0;
-        let mut phrase_match = false;
-        if !doc_array.is_null(i) {
-            let elements = doc_array.value(i);
-            if match_phrase {
-                let mut document = String::new();
-                for element in iter_str_array(elements.as_ref()).flatten() {
-                    if !document.is_empty() {
-                        document.push(' ');
-                    }
-                    document.push_str(element);
-                }
-                (all_tokens, phrase_match) = count_text(&document, temp_query_token_counts)?;
-            } else {
-                for element in iter_str_array(elements.as_ref()).flatten() {
-                    all_tokens += count_text(element, temp_query_token_counts)?.0;
-                }
-            }
+        if doc_array.is_null(i) {
+            continue;
         }
-        if all_tokens > 0 {
-            append_counts(
-                i,
-                row_id_array.value(i),
-                all_tokens,
-                temp_query_token_counts,
-                phrase_match,
-            )?;
+
+        let elements = doc_array.value(i);
+        let mut doc = String::new();
+        for element in iter_str_array(elements.as_ref()).flatten() {
+            if !doc.is_empty() {
+                doc.push(' ');
+            }
+            doc.push_str(element);
+        }
+        if !doc.is_empty() {
+            append_doc(i, row_id_array.value(i), Some(&doc))?;
         }
     }
 
@@ -1015,6 +995,24 @@ pub(super) fn initialize_scorer(
     MemBM25Scorer::new(total_tokens, num_docs, token_counts_map)
 }
 
+fn collapse_flattened_rows(batch: RecordBatch) -> Result<RecordBatch> {
+    let row_ids = batch[ROW_ID].as_primitive::<UInt64Type>().values();
+    let scores = batch[SCORE_COL].as_primitive::<Float32Type>().values();
+    let (row_ids, scores): (Vec<_>, Vec<_>) = collapse_scored_rows(
+        row_ids.iter().copied().zip(scores.iter().copied()),
+        usize::MAX,
+    )
+    .into_iter()
+    .unzip();
+    Ok(RecordBatch::try_new(
+        FTS_SCHEMA.clone(),
+        vec![
+            Arc::new(UInt64Array::from(row_ids)) as ArrayRef,
+            Arc::new(Float32Array::from(scores)) as ArrayRef,
+        ],
+    )?)
+}
+
 pub(super) fn flat_bm25_score(
     query_tokens: &Tokens,
     counted_input: &RecordBatch,
@@ -1088,6 +1086,15 @@ pub(super) fn flat_bm25_score(
                 })
         })
         .transpose()?;
+    let mut json_hits = if let Some(nodes) = counted_input.column_by_name("json_node") {
+        Some((
+            JsonMatch::new(query_tokens, operator)?,
+            nodes.as_primitive::<UInt32Type>(),
+            counted_input["json_parent"].as_primitive::<UInt32Type>(),
+        ))
+    } else {
+        None
+    };
     for (input_index, query_token_counts) in query_token_counts
         .chunks_exact(query_tokens.len())
         .enumerate()
@@ -1095,6 +1102,25 @@ pub(super) fn flat_bm25_score(
         let num_tokens_in_doc = all_token_counts_iter.next().expect_ok()?;
         let row_id = row_ids_iter.next().expect_ok()?;
         if num_tokens_in_doc == 0 {
+            continue;
+        }
+        if let Some((hits, nodes, parents)) = &mut json_hits {
+            let node = nodes.value(input_index);
+            hits.add_node(row_id, node, parents.value(input_index));
+            let norm = K1 * (1.0 - B + B * num_tokens_in_doc as f32 / scorer.avg_doc_length());
+            for (i, &freq) in query_token_counts
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| **f > 0)
+            {
+                let freq = freq as f32;
+                hits.add_hit(
+                    i,
+                    row_id,
+                    node,
+                    query_weights[i] * freq * (K1 + 1.0) / (freq + norm),
+                );
+            }
             continue;
         }
         if operator == Operator::And
@@ -1127,6 +1153,12 @@ pub(super) fn flat_bm25_score(
         }
     }
 
+    if let Some((hits, _, _)) = json_hits {
+        for (row, score) in hits.finish()? {
+            row_ids_builder.append_value(row);
+            scores_builder.append_value(score * boost);
+        }
+    }
     let row_ids = row_ids_builder.finish();
     let scores = scores_builder.finish();
     let mut columns = vec![Arc::new(row_ids) as ArrayRef];
@@ -1345,6 +1377,7 @@ pub async fn flat_bm25_search_stream_with_fuzzy_and_scorer(
     Option<Arc<PreparedBm25Query>>,
 )> {
     let mode = doc_tokenizer.json_tokenizer_mode();
+    let flattened = mode == Some(JsonTokenizerMode::FlattenedSubDocs);
     // 1. Canonical prepared-query replay (exact or fuzzy, e.g. distributed flat).
     if let Some(prepared) = fuzzy.prepared_query {
         let FlatBm25SearchOptions {
@@ -1411,6 +1444,13 @@ pub async fn flat_bm25_search_stream_with_fuzzy_and_scorer(
                         boost,
                         phrase_slop,
                     )
+                    .and_then(|scores| {
+                        if flattened && phrase_slop.is_some() {
+                            collapse_flattened_rows(scores)
+                        } else {
+                            Ok(scores)
+                        }
+                    })
                     .map(|scores| stream::iter(slice_into_batches(scores, target_batch_size)))
                     .map_err(datafusion_common::DataFusionError::from)
                 });
@@ -1564,11 +1604,10 @@ pub async fn flat_bm25_search_stream_with_fuzzy_and_scorer(
                     let mut token_match_cache = HashMap::<String, Vec<usize>>::new();
                     let mut doc_term_freqs = HashMap::<String, u64>::new();
 
-                    let mut scan_text = |doc: &str,
-                                         doc_term_freqs: &mut HashMap<String, u64>,
-                                         candidates_by_group: &mut [BTreeSet<String>]|
+                    let mut scan_tokens = |stream: &mut dyn TokenStream,
+                                           doc_term_freqs: &mut HashMap<String, u64>,
+                                           candidates_by_group: &mut [BTreeSet<String>]|
                      -> u64 {
-                        let mut stream = tokenizer.token_stream_for_doc(doc);
                         let mut all_tokens = 0u64;
                         let mut last_position = None;
                         while let Some(token) = stream.next() {
@@ -1603,21 +1642,25 @@ pub async fn flat_bm25_search_stream_with_fuzzy_and_scorer(
                         |row_index: usize,
                          row_id: u64,
                          all_tokens: u64,
+                         node: Option<[u32; 2]>,
                          doc_term_freqs: &mut HashMap<String, u64>,
                          accum: &mut FuzzyBatchAccum| {
                             if coordinate_rank > 0 || all_tokens > 0 {
                                 accum.doc_count += 1;
                                 accum.total_tokens += all_tokens;
-                                if !doc_term_freqs.is_empty() {
+                                if flattened || !doc_term_freqs.is_empty() {
                                     let mut term_freqs = Vec::with_capacity(doc_term_freqs.len());
                                     for (term, freq) in doc_term_freqs.drain() {
                                         *accum.term_df.entry(term.clone()).or_insert(0) += 1;
                                         term_freqs.push((term, freq));
                                     }
-                                    let doc_indices = input_doc_indices
-                                        .iter()
-                                        .map(|col| col.value(row_index))
-                                        .collect();
+                                    let doc_indices =
+                                        node.map(|n| n.to_vec()).unwrap_or_else(|| {
+                                            input_doc_indices
+                                                .iter()
+                                                .map(|col| col.value(row_index))
+                                                .collect()
+                                        });
                                     accum.matched_docs.push(FuzzyMatchedDoc {
                                         row_id,
                                         doc_indices,
@@ -1638,18 +1681,38 @@ pub async fn flat_bm25_search_stream_with_fuzzy_and_scorer(
                                     .enumerate()
                             {
                                 doc_term_freqs.clear();
-                                let all_tokens = match doc {
-                                    Some(doc) => scan_text(
-                                        doc,
-                                        &mut doc_term_freqs,
-                                        &mut accum.candidates_by_group,
-                                    ),
-                                    None => 0,
-                                };
+                                if let Some(doc) = doc {
+                                    let start = accum.matched_docs.len();
+                                    let mut matched = false;
+                                    visit_documents(tokenizer.as_mut(), doc, |stream, node| {
+                                        let len = scan_tokens(
+                                            stream,
+                                            &mut doc_term_freqs,
+                                            &mut accum.candidates_by_group,
+                                        );
+                                        matched |= !doc_term_freqs.is_empty();
+                                        finish_doc(
+                                            row_index,
+                                            *row_id,
+                                            len,
+                                            node,
+                                            &mut doc_term_freqs,
+                                            &mut accum,
+                                        );
+                                        Ok(())
+                                    })?;
+                                    // Retain ancestors only for rows with a candidate hit.
+                                    if flattened && !matched {
+                                        accum.matched_docs.truncate(start);
+                                    }
+                                    continue;
+                                }
+                                let all_tokens = 0;
                                 finish_doc(
                                     row_index,
                                     *row_id,
                                     all_tokens,
+                                    None,
                                     &mut doc_term_freqs,
                                     &mut accum,
                                 );
@@ -1669,8 +1732,8 @@ pub async fn flat_bm25_search_stream_with_fuzzy_and_scorer(
                                 if !doc_array.is_null(i) {
                                     let elements = doc_array.value(i);
                                     for element in iter_str_array(elements.as_ref()).flatten() {
-                                        all_tokens += scan_text(
-                                            element,
+                                        all_tokens += scan_tokens(
+                                            &mut tokenizer.token_stream_for_doc(element),
                                             &mut doc_term_freqs,
                                             &mut accum.candidates_by_group,
                                         );
@@ -1680,6 +1743,7 @@ pub async fn flat_bm25_search_stream_with_fuzzy_and_scorer(
                                     i,
                                     row_id_array.value(i),
                                     all_tokens,
+                                    None,
                                     &mut doc_term_freqs,
                                     &mut accum,
                                 );
@@ -1699,8 +1763,8 @@ pub async fn flat_bm25_search_stream_with_fuzzy_and_scorer(
                                 if !doc_array.is_null(i) {
                                     let elements = doc_array.value(i);
                                     for element in iter_str_array(elements.as_ref()).flatten() {
-                                        all_tokens += scan_text(
-                                            element,
+                                        all_tokens += scan_tokens(
+                                            &mut tokenizer.token_stream_for_doc(element),
                                             &mut doc_term_freqs,
                                             &mut accum.candidates_by_group,
                                         );
@@ -1710,6 +1774,7 @@ pub async fn flat_bm25_search_stream_with_fuzzy_and_scorer(
                                     i,
                                     row_id_array.value(i),
                                     all_tokens,
+                                    None,
                                     &mut doc_term_freqs,
                                     &mut accum,
                                 );
@@ -1843,9 +1908,15 @@ pub async fn flat_bm25_search_stream_with_fuzzy_and_scorer(
     });
     let mut matched_groups_set = HashSet::with_capacity(distinct_group_count);
 
+    let mut json_hits = flattened
+        .then(|| JsonMatch::new(expanded_tokens, operator))
+        .transpose()?;
     for doc in &matched_docs {
         if doc.all_tokens == 0 {
             continue;
+        }
+        if let Some(hits) = &mut json_hits {
+            hits.add_node(doc.row_id, doc.doc_indices[0], doc.doc_indices[1]);
         }
         let doc_norm = K1 * (1.0 - B + B * doc.all_tokens as f32 / avg_dl);
         let mut score = 0.0f32;
@@ -1857,6 +1928,14 @@ pub async fn flat_bm25_search_stream_with_fuzzy_and_scorer(
                 let freq_f = *freq as f32;
                 let tf_factor = freq_f * (K1 + 1.0) / (freq_f + doc_norm);
                 for &idx in indices {
+                    if let Some(hits) = &mut json_hits {
+                        hits.add_hit(
+                            idx,
+                            doc.row_id,
+                            doc.doc_indices[0],
+                            query_weights[idx] * tf_factor,
+                        );
+                    }
                     score += query_weights[idx] * tf_factor;
                     if operator == Operator::And {
                         matched_groups_set.insert(expanded_tokens.term_group(idx));
@@ -1864,7 +1943,7 @@ pub async fn flat_bm25_search_stream_with_fuzzy_and_scorer(
                 }
             }
         }
-        if !any_match {
+        if !any_match || json_hits.is_some() {
             continue;
         }
         if operator == Operator::And && matched_groups_set.len() < distinct_group_count {
@@ -1882,6 +1961,12 @@ pub async fn flat_bm25_search_stream_with_fuzzy_and_scorer(
         }
     }
 
+    if let Some(hits) = json_hits {
+        for (row, score) in hits.finish()? {
+            row_ids_builder.append_value(row);
+            scores_builder.append_value(score * boost);
+        }
+    }
     let mut columns = vec![Arc::new(row_ids_builder.finish()) as ArrayRef];
     if let Some(mut builder) = doc_indices_builder {
         columns.push(Arc::new(builder.finish()) as ArrayRef);
@@ -1927,6 +2012,8 @@ pub async fn flat_bm25_search_stream_with_options_and_scorer(
     // Pre-await synchronous work: query tokenization + chunk-stream setup.
     let pre_await_start = std::time::Instant::now();
     let query_tokens = Arc::new(try_collect_query_tokens(&query, &mut tokenizer)?);
+    let should_deduplicate_rows =
+        tokenizer.json_tokenizer_mode() == Some(JsonTokenizerMode::FlattenedSubDocs);
 
     // A query that tokenizes to no terms (e.g. only stop words) has no
     // searchable content and matches nothing. Return early rather than
@@ -2010,20 +2097,31 @@ pub async fn flat_bm25_search_stream_with_options_and_scorer(
                     .map(|column| column.as_boolean())
             })
             .transpose()?;
-        let matches = BooleanArray::from_iter(
-            counts
-                .values()
-                .chunks_exact(query_tokens.len())
-                .enumerate()
-                .map(|(row, counts)| {
-                    counts.iter().any(|count| *count > 0)
-                        && (operator != Operator::And
-                            || query_groups
-                                .iter()
-                                .all(|group| group.iter().any(|idx| counts[*idx] > 0)))
-                        && phrase_matches.is_none_or(|matches| matches.value(row))
-                }),
-        );
+        let matches = if batch.column_by_name("json_node").is_some() {
+            // A matching leaf can have ancestors with no matching terms of their own.
+            let rows = batch[ROW_ID].as_primitive::<UInt64Type>().values();
+            let candidates = rows
+                .iter()
+                .zip(counts.values().chunks_exact(query_tokens.len()))
+                .filter_map(|(row, freqs)| freqs.iter().any(|f| *f > 0).then_some(*row))
+                .collect::<HashSet<_>>();
+            BooleanArray::from_iter(rows.iter().map(|row| candidates.contains(row)))
+        } else {
+            BooleanArray::from_iter(
+                counts
+                    .values()
+                    .chunks_exact(query_tokens.len())
+                    .enumerate()
+                    .map(|(row, counts)| {
+                        counts.iter().any(|count| *count > 0)
+                            && (operator != Operator::And
+                                || query_groups
+                                    .iter()
+                                    .all(|group| group.iter().any(|idx| counts[*idx] > 0)))
+                            && phrase_matches.is_none_or(|matches| matches.value(row))
+                    }),
+            )
+        };
         let batch = arrow::compute::filter_record_batch(&batch, &matches)?;
         if batch.num_rows() > 0 {
             retained_bytes += batch.get_array_memory_size() as u64;
@@ -2055,6 +2153,13 @@ pub async fn flat_bm25_search_stream_with_options_and_scorer(
                 boost,
                 phrase_slop,
             )
+            .and_then(|scores| {
+                if should_deduplicate_rows && phrase_slop.is_some() {
+                    collapse_flattened_rows(scores)
+                } else {
+                    Ok(scores)
+                }
+            })
             .map(|scores| stream::iter(slice_into_batches(scores, target_batch_size)))
             .map_err(datafusion_common::DataFusionError::from);
             if let Some(t) = &elapsed_compute {
