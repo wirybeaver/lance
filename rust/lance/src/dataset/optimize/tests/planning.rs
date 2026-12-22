@@ -1129,6 +1129,7 @@ async fn stable_row_id_compaction_preserves_unsupported_index_coverage(
             value: Vec::new(),
         })),
         index_version: i32::MAX,
+        index_feature_flags: 0,
         created_at: None,
         base_id: None,
         files: None,

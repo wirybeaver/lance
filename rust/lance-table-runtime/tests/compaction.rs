@@ -414,6 +414,7 @@ async fn eager_compaction_without_bindings_preserves_opaque_index(#[case] stable
         dataset_version: table.version_id(),
         fragment_bitmap: Some([protected.id as u32].into_iter().collect()),
         index_version: 42,
+        index_feature_flags: 0,
         index_details: Some(Arc::new(prost_types::Any {
             type_url: "type.example.com/FutureIndex".into(),
             value: vec![1, 2, 3],

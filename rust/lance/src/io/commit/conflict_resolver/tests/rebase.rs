@@ -15,6 +15,7 @@ async fn tagged_fri_rebase_returns_error_instead_of_panicking() {
         fragment_bitmap: None,
         index_details: None,
         index_version: 1,
+        index_feature_flags: 0,
         created_at: None,
         base_id: None,
         files: None,

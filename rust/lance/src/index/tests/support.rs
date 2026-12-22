@@ -36,6 +36,7 @@ pub async fn write_vector_segment_metadata(
         fragment_bitmap: Some(fragment_bitmap.into_iter().collect()),
         index_details: Some(Arc::new(vector_index_details_default())),
         index_version: IndexType::Vector.version(),
+        index_feature_flags: 0,
         created_at: Some(chrono::Utc::now()),
         base_id: None,
         files: Some(vec![lance_table::format::IndexFile {
@@ -699,6 +700,7 @@ pub fn two_column_reader() -> impl arrow_array::RecordBatchReader + Send + 'stat
 
 #[derive(Debug, Clone, Copy)]
 pub enum UnreadableIndexKind {
+    UnknownFeature,
     NewerVersion,
     UnknownType,
     ReservedField,
@@ -711,6 +713,7 @@ pub async fn hide_index_as(dataset: &mut Dataset, index_name: &str, kind: Unread
     assert_eq!(current.len(), 1);
     let mut unreadable = current.clone();
     match kind {
+        UnreadableIndexKind::UnknownFeature => unreadable[0].index_feature_flags = 1 << 63,
         UnreadableIndexKind::NewerVersion => {
             // Derive the unsupported version from what this build's
             // plugin actually reports as its max supported version,

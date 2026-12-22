@@ -145,6 +145,12 @@ impl AdjustIndexCoverage {
                 self.parts.uuid, self.parts.name, segment.fields, segment.covering_fields
             )));
         }
+        if !added.is_empty() && !segment.features_supported() {
+            return Err(Error::not_supported(format!(
+                "cannot extend index {} with unknown features",
+                segment.uuid
+            )));
+        }
         let Some(bitmap) = segment.fragment_bitmap.as_mut() else {
             return Err(Error::invalid_input(format!(
                 "index segment {} records no fragment coverage, so there is nothing to adjust; \

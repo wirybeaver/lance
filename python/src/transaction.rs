@@ -147,6 +147,10 @@ impl FromPyObject<'_, '_> for PyLance<IndexMetadata> {
             fragment_bitmap,
             index_details,
             index_version,
+            index_feature_flags: match ob.getattr("index_feature_flags") {
+                Ok(value) => value.extract()?,
+                Err(_) => 0,
+            },
             created_at,
             base_id,
             files,
@@ -191,8 +195,12 @@ impl<'py> IntoPyObject<'py> for PyLance<&IndexMetadata> {
             .getattr("Index")
             .expect("Failed to get Index class");
         // PyO3 accepts at most twelve positional arguments in one tuple; the
-        // two trailing dataclass fields go by keyword.
+        // trailing dataclass fields go by keyword.
         let kwargs = PyDict::new(py);
+        kwargs.set_item(
+            intern!(py, "index_feature_flags"),
+            self.0.index_feature_flags,
+        )?;
         kwargs.set_item(intern!(py, "clustering_id"), self.0.clustering_id)?;
         kwargs.set_item(intern!(py, "metadata"), self.0.metadata.clone())?;
         cls.call(
