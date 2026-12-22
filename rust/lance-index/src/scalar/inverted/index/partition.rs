@@ -198,9 +198,16 @@ impl FuzzyAutomaton {
     pub(in crate::scalar::inverted) fn new(
         token: &str,
         token_type: &DocType,
+        mode: Option<JsonTokenizerMode>,
         params: &FtsSearchParams,
     ) -> Result<Self> {
-        let fuzzy = fuzzy_term_options(token, token_type, params.fuzziness, params.prefix_length);
+        let fuzzy = fuzzy_term_options(
+            token,
+            token_type,
+            mode,
+            params.fuzziness,
+            params.prefix_length,
+        );
         if token.is_ascii() {
             let levenshtein = fst::automaton::Levenshtein::new(token, fuzzy.edit_distance)
                 .map_err(|error| {
@@ -1027,7 +1034,7 @@ impl InvertedPartition {
                 continue;
             }
             let mut candidates = BTreeSet::new();
-            let automaton = FuzzyAutomaton::new(token, tokens.token_type(), params)?;
+            let automaton = FuzzyAutomaton::new(token, tokens.token_type(), None, params)?;
             self.collect_fuzzy_candidates_with_automaton(&automaton, remaining, &mut candidates)?;
             for candidate in candidates {
                 if new_tokens.len() >= params.max_expansions {
@@ -1042,7 +1049,8 @@ impl InvertedPartition {
         }
         Ok(
             Tokens::with_positions(new_tokens, new_positions, tokens.token_type().clone())
-                .with_term_groups(new_groups),
+                .with_term_groups(new_groups)
+                .with_json_predicates(tokens.json_predicates().to_vec()),
         )
     }
 
@@ -2226,7 +2234,7 @@ mod tests {
         let params = FtsSearchParams::new()
             .with_fuzziness(Some(1))
             .with_prefix_length(1);
-        let automaton = FuzzyAutomaton::new("cafe", &DocType::Text, &params).unwrap();
+        let automaton = FuzzyAutomaton::new("cafe", &DocType::Text, None, &params).unwrap();
 
         assert!(automaton_accepts(&automaton, "café".as_bytes()));
         assert!(!automaton_accepts(&automaton, "dafé".as_bytes()));
@@ -2237,7 +2245,7 @@ mod tests {
     #[case::unicode("éabcdefghijklmnopqrstuvwxyz")]
     fn excessive_fuzziness_is_an_input_error(#[case] token: &str) {
         let params = FtsSearchParams::new().with_fuzziness(Some(10));
-        let Err(error) = FuzzyAutomaton::new(token, &DocType::Text, &params) else {
+        let Err(error) = FuzzyAutomaton::new(token, &DocType::Text, None, &params) else {
             panic!("fuzziness=10 must exceed the automaton construction budget");
         };
 

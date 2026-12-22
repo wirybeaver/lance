@@ -3,6 +3,8 @@
 
 use super::partition::FuzzyAutomaton;
 use super::*;
+use crate::scalar::inverted::json_match::JsonMatch;
+use crate::scalar::inverted::{merge_row_scores, top_scored_rows};
 
 const LANCE_FTS_REUSE_PREPARED_SCORER_ENV: &str = "LANCE_FTS_REUSE_PREPARED_SCORER";
 
@@ -76,7 +78,11 @@ pub(in crate::scalar::inverted) fn expand_fuzzy_vocabulary<'a>(
             }
             if indices.len() != 0 {
                 for source in sources {
-                    let automaton = FuzzyAutomaton::new(source, tokens.token_type(), params)?;
+                    let mode = indices
+                        .clone()
+                        .next()
+                        .and_then(|idx| idx.params().json_tokenizer_mode);
+                    let automaton = FuzzyAutomaton::new(source, tokens.token_type(), mode, params)?;
                     for index in indices.clone() {
                         index.collect_fuzzy_candidates_with_automaton(
                             &automaton,
@@ -89,6 +95,11 @@ pub(in crate::scalar::inverted) fn expand_fuzzy_vocabulary<'a>(
             Ok(candidates)
         },
     )
+}
+
+enum RankedCandidates {
+    Documents(Vec<Reverse<ScoredPartitionDoc>>),
+    Rows(Vec<ScoredDoc>),
 }
 
 impl InvertedIndex {
@@ -737,6 +748,71 @@ impl InvertedIndex {
         .await
     }
 
+    /// Score matching nodes, then project through the shared array ancestors.
+    async fn search_json_parents(
+        &self,
+        tokens: &Tokens,
+        operator: Operator,
+        mask: Arc<RowAddrMask>,
+        metrics: &dyn MetricsCollector,
+        scorer: &MemBM25Scorer,
+    ) -> Result<Vec<(u64, f32)>> {
+        let mut results = Vec::new();
+        for partition in &self.partitions {
+            let mut hits = JsonMatch::new(tokens, operator)?;
+            let PartitionDocumentStore::Modern(documents) = &partition.docs else {
+                return Err(Error::index(
+                    "flattened JSON requires modern posting documents",
+                ));
+            };
+            let visibility = documents.visibility(mask.clone(), false).await?;
+            for (i, term) in tokens.into_iter().enumerate() {
+                let Some(term_id) = partition.tokens.get(term) else {
+                    continue;
+                };
+                let posting = partition
+                    .inverted_list
+                    .posting_list(term_id, false, metrics)
+                    .await?;
+                let (ids, frequencies): (Vec<_>, Vec<_>) = posting
+                    .iter()
+                    .filter_map(|(id, freq, _)| {
+                        let id = DocId::new(id as u32);
+                        visibility.selected(id).then_some((id, freq))
+                    })
+                    .unzip();
+                if ids.is_empty() {
+                    continue;
+                }
+                let (keys, lengths) = futures::try_join!(
+                    documents.resolve_document_keys(&ids),
+                    documents.resolve_scoring_lengths(&ids),
+                )?;
+                let weight = scorer.query_weight(term);
+                for (((row, node), length), freq) in keys.into_iter().zip(lengths).zip(frequencies)
+                {
+                    hits.add_posting(
+                        i,
+                        row,
+                        node[0],
+                        node[1],
+                        weight * scorer.doc_weight(freq, length),
+                    );
+                }
+            }
+
+            // A deeper ancestor may have no matching token. Its row is local to this partition.
+            let rows = hits.rows_missing_parents();
+            if !rows.is_empty() {
+                for (row, node) in documents.resolve_row_keys(&rows).await? {
+                    hits.add_node(row, node[0], node[1]);
+                }
+            }
+            results.extend(hits.finish()?);
+        }
+        Ok(results)
+    }
+
     // This is the boundary between query preparation and final document search;
     // each argument is an independent prepared input consumed by both legacy and
     // modern implementations.
@@ -768,6 +844,37 @@ impl InvertedIndex {
         let limit = params.limit.unwrap_or(usize::MAX);
         if limit == 0 {
             return Ok(Vec::new());
+        }
+
+        // A single positional value can use the normal conjunction fast path when its
+        // ordinal and value are at the same array level and all original groups survived.
+        let operator = match tokens.json_predicates() {
+            [predicate]
+                if predicate.ordinals.start == 0
+                    && predicate.values.len() == 1
+                    && predicate.values.end as usize == tokens.len()
+                    && (0..tokens.len()).all(|i| tokens.term_group(i) == i as u32) =>
+            {
+                Operator::And
+            }
+            _ => operator,
+        };
+        if self.params.json_tokenizer_mode == Some(JsonTokenizerMode::FlattenedSubDocs)
+            && params.phrase_slop.is_none()
+            && JsonMatch::needs_parent_join(&tokens, operator)?
+        {
+            let mask = self.restrict_mask(prefilter.mask());
+            let hits = self
+                .search_json_parents(&tokens, operator, mask, metrics.as_ref(), scorer)
+                .await?;
+            return Ok(top_scored_rows(
+                hits.into_iter()
+                    .filter(|(_, s)| initial_score_floor.is_none_or(|floor| *s > floor)),
+                limit,
+            )
+            .into_iter()
+            .map(|(row, score)| ScoredDoc::new(row, score))
+            .collect());
         }
         let mask = self.restrict_mask(prefilter.mask());
         if self.is_legacy() {
@@ -984,7 +1091,10 @@ impl InvertedIndex {
         &self,
         request: ModernSearchRequest<'_>,
     ) -> Result<Vec<ScoredDoc>> {
-        let ranked = self.bm25_search_modern_candidates(request).await?;
+        let ranked = match self.bm25_search_modern_candidates(request).await? {
+            RankedCandidates::Rows(rows) => return Ok(rows),
+            RankedCandidates::Documents(ranked) => ranked,
+        };
         if let Some(result) = self.resolve_resident_modern_candidates(&ranked)? {
             return Ok(result);
         }
@@ -1009,17 +1119,21 @@ impl InvertedIndex {
         // `bm25_search_modern_candidates` after visibility checks, avoiding an
         // extra sequential RTT and skipping length reads on filtered-out
         // partitions.
-        let ranked = self.bm25_search_modern_candidates(request).await?;
-        self.resolve_deferred_modern_candidates(ranked).await
+        match self.bm25_search_modern_candidates(request).await? {
+            RankedCandidates::Rows(rows) => Ok(rows),
+            RankedCandidates::Documents(ranked) => {
+                self.resolve_deferred_modern_candidates(ranked).await
+            }
+        }
     }
 
     async fn bm25_search_modern_candidates(
         &self,
         request: ModernSearchRequest<'_>,
-    ) -> Result<Vec<Reverse<ScoredPartitionDoc>>> {
+    ) -> Result<RankedCandidates> {
         let ModernSearchRequest {
             tokens,
-            params,
+            mut params,
             operator,
             mask,
             metrics,
@@ -1060,7 +1174,14 @@ impl InvertedIndex {
             })
             .collect::<Vec<_>>();
         if searched_partitions.is_empty() {
-            return Ok(Vec::new());
+            return Ok(RankedCandidates::Documents(Vec::new()));
+        }
+        // A document cutoff can discard whole rows when several hits belong
+        // to one row. Reduce each partition to row scores as it arrives.
+        let flattened =
+            self.params.json_tokenizer_mode == Some(JsonTokenizerMode::FlattenedSubDocs);
+        if flattened {
+            Arc::make_mut(&mut params).limit = None;
         }
         let search_guard = super::scheduling::MODERN_SEARCHES.enter();
         let workers = get_num_compute_intensive_cpus().min(32);
@@ -1222,6 +1343,21 @@ impl InvertedIndex {
             .buffer_unordered(buffered_chunks)
             .map_ok(|results| stream::iter(results.into_iter().map(Result::Ok)))
             .try_flatten();
+        if flattened {
+            let mut rows = HashMap::new();
+            while let Some((ordinal, scored)) = parts.try_next().await? {
+                let docs = self.partitions[ordinal].docs.modern().expect_ok()?;
+                let (ids, scores): (Vec<_>, Vec<_>) = scored.into_iter().unzip();
+                let addresses = docs.resolve_addresses(&ids).await?;
+                merge_row_scores(&mut rows, addresses.into_iter().zip(scores));
+            }
+            let ranked = top_scored_rows(rows, limit)
+                .into_iter()
+                .map(|(row, score)| ScoredDoc::new(row, score))
+                .collect();
+            return Ok(RankedCandidates::Rows(ranked));
+        }
+
         while let Some((partition_ordinal, scored)) = parts.try_next().await? {
             for (doc_id, score) in scored {
                 push_scored_partition_doc(
@@ -1233,7 +1369,7 @@ impl InvertedIndex {
             }
         }
 
-        Ok(ranked.into_sorted_vec())
+        Ok(RankedCandidates::Documents(ranked.into_sorted_vec()))
     }
 
     fn resolve_resident_modern_candidates(
