@@ -19,6 +19,7 @@ use datafusion::error::DataFusionError;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::StreamExt;
+use lance_arrow::{iter_str_array, json::JsonValues};
 use lance_core::{
     ROW_ADDR, ROW_ID,
     datatypes::{Field, LogicalType, Schema, format_field_path, parse_field_path},
@@ -108,6 +109,21 @@ impl ResolvedFtsField {
                 self.root_column
             ))
         })?;
+        let schema = batch.schema();
+        let field = schema.field_with_name(&self.root_column)?;
+        if let Some(json_values) = JsonValues::try_new(field, column) {
+            let text_values = json_values.try_to_text()?;
+            return Ok(iter_str_array(text_values.as_ref())
+                .enumerate()
+                .filter_map(|(row_index, text)| {
+                    text.map(|text| FtsDocument {
+                        row_index,
+                        text: text.to_owned(),
+                        doc_index: Vec::new(),
+                    })
+                })
+                .collect());
+        }
         self.documents_from_array(column, batch.num_rows())
     }
 
@@ -117,6 +133,9 @@ impl ResolvedFtsField {
             DocumentGranularity::Row => {
                 documents.reserve(num_rows);
                 for row_index in 0..num_rows {
+                    if column.is_null(row_index) {
+                        continue;
+                    }
                     let mut text = String::new();
                     append_row_text(&self.traversal, column.as_ref(), row_index, &mut text)?;
                     documents.push(FtsDocument {
@@ -898,8 +917,25 @@ pub(crate) fn normalize_inverted_details(
 ) -> Result<InvertedIndexDetails> {
     if !matches!(index.index_version, 0..=4) {
         return Err(Error::invalid_input(format!(
-            "FTS index '{}' has unsupported index_version {}; expected 0, 1, 2, 3, or 4",
+            "FTS index '{}' has unsupported index_version {}; expected 0 through 4",
             index.name, index.index_version
+        )));
+    }
+    use lance_index::pbold::inverted_index_details::JsonTokenizerMode;
+    let mode = details
+        .json_tokenizer_mode
+        .map(JsonTokenizerMode::try_from)
+        .transpose()
+        .map_err(|err| Error::invalid_input(format!("unknown json_tokenizer_mode: {err}")))?;
+    let flattened = mode == Some(JsonTokenizerMode::FlattenedSubDocs);
+    if flattened != (index.index_feature_flags & IndexMetadata::FLAG_FLATTENED_JSON != 0)
+        || flattened && index.index_version != 4
+        || mode.is_some()
+            && DocumentGranularity::try_from(details.document_granularity)?.is_list_element()
+    {
+        return Err(Error::invalid_input(format!(
+            "FTS index '{}' has inconsistent JSON mode, feature flags, version or document granularity",
+            index.name
         )));
     }
     if details.posting_format_version.is_none() {
@@ -1110,6 +1146,7 @@ async fn promote_finalized_segment(
     })?;
     Ok(IndexMetadata {
         dataset_version: dataset.manifest.version,
+        index_feature_flags: IndexMetadata::features_for_details(&details_any),
         index_details: Some(Arc::new(details_any)),
         files: Some(index_files_to_table(files)),
         ..segment.clone()
@@ -1653,6 +1690,25 @@ mod tests {
         let details = normalize_inverted_details(&metadata, details).unwrap();
 
         assert_eq!(details.posting_format_version, posting_format_version);
+    }
+
+    #[test]
+    fn reject_inconsistent_json_segment_metadata() {
+        use lance_index::pbold::inverted_index_details::JsonTokenizerMode;
+        let mut metadata = IndexMetadata::try_from(lance_table::format::pb::IndexMetadata {
+            uuid: Some((&Uuid::new_v4()).into()),
+            index_version: Some(4),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut details = InvertedIndexDetails::try_from(&InvertedIndexParams::default()).unwrap();
+        details.json_tokenizer_mode = Some(99);
+        assert!(normalize_inverted_details(&metadata, details.clone()).is_err());
+        details.json_tokenizer_mode = Some(JsonTokenizerMode::FlattenedSubDocs as i32);
+        assert!(normalize_inverted_details(&metadata, details.clone()).is_err());
+        metadata.index_feature_flags = IndexMetadata::FLAG_FLATTENED_JSON;
+        details.json_tokenizer_mode = None;
+        assert!(normalize_inverted_details(&metadata, details).is_err());
     }
 
     #[test]
