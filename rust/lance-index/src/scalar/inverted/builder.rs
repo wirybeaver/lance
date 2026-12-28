@@ -5,7 +5,7 @@ use super::{InvertedIndexParams, index::*};
 
 mod pipeline;
 use crate::scalar::RowAddrTranslatorRef;
-use crate::scalar::inverted::document_tokenizer::DocType;
+use crate::scalar::inverted::document_tokenizer::{DocType, JsonTokenizerMode};
 use crate::scalar::inverted::json::JsonTextStream;
 use crate::scalar::inverted::tokenizer::LEGACY_BLOCK_SIZE;
 use crate::scalar::inverted::tokenizer::document_tokenizer::LanceTokenizer;
@@ -36,6 +36,7 @@ use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
 use lance_index_core::remapping::RowAddrTranslator;
 use lance_io::object_store::ObjectStore;
 use lance_select::RowSetOps;
+use lance_tokenizer::Token;
 use object_store::path::Path;
 use roaring::RoaringBitmap;
 use smallvec::SmallVec;
@@ -351,9 +352,7 @@ impl InvertedIndexBuilder {
 
         // infer lance_tokenizer based on document type
         if self.params.lance_tokenizer.is_none() {
-            let schema = new_data.schema();
-            let field = schema.column_with_name(doc_col).expect_ok()?.1;
-            let doc_type = DocType::try_from(field)?;
+            let doc_type = DocType::try_from(schema.field(0))?;
             self.params.lance_tokenizer = Some(doc_type.as_ref().to_string());
         }
 
@@ -426,8 +425,7 @@ impl InvertedIndexBuilder {
         let doc_col = schema.field(0).name();
 
         if self.params.lance_tokenizer.is_none() {
-            let field = schema.column_with_name(doc_col).expect_ok()?.1;
-            let doc_type = DocType::try_from(field)?;
+            let doc_type = DocType::try_from(schema.field(0))?;
             self.params.lance_tokenizer = Some(doc_type.as_ref().to_string());
         }
 
@@ -1963,7 +1961,7 @@ struct WorkerOutput {
 
 enum DocumentSource<'a> {
     Text(&'a str),
-    StringList(&'a dyn Array),
+    Tokens(&'a [Token]),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2095,8 +2093,7 @@ impl IndexWorker {
                         .iter()
                         .map(|column| column.value(row_index))
                         .collect::<Vec<_>>();
-                    self.process_document(*row_id, DocumentSource::Text(doc), &doc_index)
-                        .await?;
+                    self.process_document(*row_id, doc, &doc_index).await?;
                 }
             }
             DataType::List(_) => {
@@ -2149,7 +2146,7 @@ impl IndexWorker {
                 continue;
             };
 
-            self.process_document(*row_id, DocumentSource::StringList(doc.as_ref()), &[])
+            self.process_document(*row_id, &Self::materialize_string_list(doc.as_ref()), &[])
                 .await?;
         }
 
@@ -2175,156 +2172,130 @@ impl IndexWorker {
         doc
     }
 
-    async fn process_document(
+    async fn process_document(&mut self, row_id: u64, doc: &str, doc_index: &[u32]) -> Result<()> {
+        self.total_doc_length += doc.len();
+        let builder_was_empty = self.builder.docs.is_empty();
+        if self.tokenizer.json_tokenizer_mode() == Some(JsonTokenizerMode::FlattenedSubDocs) {
+            let nodes = self.tokenizer.documents_with_parents(doc)?;
+            let num_docs = u32::try_from(nodes.len()).map_err(|_| {
+                Error::invalid_input(format!(
+                    "JSON row_id={row_id} has {} documents, exceeding the partition limit of {}",
+                    nodes.len(),
+                    u32::MAX
+                ))
+            })?;
+            if self.builder.docs.len() > (u32::MAX - num_docs) as usize {
+                self.flush().await?;
+            }
+
+            // A parent lookup must never leave the partition containing the hit.
+            let memory_before_row = self.memory_size;
+            for node in nodes {
+                self.index_document(
+                    row_id,
+                    DocumentSource::Tokens(&node.tokens),
+                    &[node.id, node.parent],
+                )?;
+                let row_bytes = self.memory_size.saturating_sub(memory_before_row);
+                if row_bytes > self.worker_memory_limit_bytes {
+                    return Err(Error::invalid_input(format!(
+                        "JSON row_id={row_id} exceeds worker memory limit: {row_bytes} > {} bytes",
+                        self.worker_memory_limit_bytes
+                    )));
+                }
+            }
+        } else {
+            self.index_document(row_id, DocumentSource::Text(doc), doc_index)?;
+            if self.builder.docs.len() == 1 && self.memory_size > self.worker_memory_limit_bytes {
+                return Err(Error::invalid_input(format!(
+                    "single document row_id={} exceeds worker memory limit: {} > {} bytes",
+                    row_id, self.memory_size, self.worker_memory_limit_bytes
+                )));
+            }
+        }
+
+        if self.builder.docs.len() == u32::MAX as usize
+            || (!builder_was_empty && self.memory_size >= self.worker_memory_limit_bytes)
+        {
+            self.flush().await?;
+        }
+        Ok(())
+    }
+
+    fn index_document(
         &mut self,
         row_id: u64,
-        document: DocumentSource<'_>,
+        source: DocumentSource<'_>,
         doc_index: &[u32],
     ) -> Result<()> {
         let with_position = self.has_position();
         let discount_overlaps = self.tokenizer.discount_overlaps();
-        let builder_was_empty = self.builder.docs.is_empty();
         let old_temporary_memory_size = self.temporary_memory_size();
         let old_token_memory_size = self.builder.tokens.memory_size() as u64;
         let doc_id = self.builder.docs.len() as u32;
         let mut token_num: u32 = 0;
-        let mut doc_length_bytes = 0usize;
+        let mut last_position = None;
         let mut posting_memory_delta = 0i64;
-        if with_position {
-            {
-                if self.token_ids.capacity() < self.last_token_count {
-                    self.token_ids
-                        .reserve(self.last_token_count - self.token_ids.capacity());
-                }
-                self.token_ids.clear();
-                let tokenizer = &mut self.tokenizer;
-                let builder = &mut self.builder;
-                let token_ids = &mut self.token_ids;
-                let memory_size = &mut self.memory_size;
+        if self.token_ids.capacity() < self.last_token_count {
+            self.token_ids
+                .reserve(self.last_token_count - self.token_ids.capacity());
+        }
+        self.token_ids.clear();
+
+        let builder = &mut self.builder;
+        let mut record = |token: &Token| -> Result<()> {
+            let token_id = builder.tokens.get_or_add(&token.text);
+            if with_position {
                 let posting_tail_codec = builder.posting_tail_codec;
-
                 let block_size = builder.block_size;
-                let mut process_text = |text: &str| -> Result<()> {
-                    doc_length_bytes += text.len();
-                    let mut last_position = None;
-                    let mut loop_error: Option<Error> = None;
-                    tokenizer.for_each_doc_token(text, &mut |token| {
-                        let position = match Self::checked_token_position(row_id, token.position) {
-                            Ok(position) => position,
-                            Err(err) => {
-                                loop_error = Some(err);
-                                return false;
-                            }
-                        };
-                        let token_id = builder.tokens.get_or_add(&token.text);
-                        if token_id as usize == builder.posting_lists.len() {
-                            let old_posting_lists_overhead_size = (builder.posting_lists.capacity()
-                                * std::mem::size_of::<PostingListBuilder>())
-                                as u64;
-                            builder.posting_lists.push(
-                                PostingListBuilder::new_with_posting_tail_codec_and_block_size(
-                                    true,
-                                    posting_tail_codec,
-                                    block_size,
-                                ),
-                            );
-                            let new_posting_lists_overhead_size = (builder.posting_lists.capacity()
-                                * std::mem::size_of::<PostingListBuilder>())
-                                as u64;
-                            Self::adjust_tracked_value(
-                                memory_size,
-                                old_posting_lists_overhead_size,
-                                new_posting_lists_overhead_size,
-                            );
-                        }
-                        let posting_list = &mut builder.posting_lists[token_id as usize];
-                        match posting_list.add_occurrence_with_size_delta(doc_id, position) {
-                            Ok((is_new_doc, delta)) => {
-                                if is_new_doc {
-                                    token_ids.push(token_id);
-                                }
-                                posting_memory_delta += delta;
-                            }
-                            Err(err) => {
-                                loop_error = Some(err);
-                                return false;
-                            }
-                        }
-                        if !discount_overlaps || last_position != Some(token.position) {
-                            match token_num.checked_add(1) {
-                                Some(next) => token_num = next,
-                                None => {
-                                    loop_error = Some(Error::invalid_input(format!(
-                                        "document length overflow for row_id={row_id}"
-                                    )));
-                                    return false;
-                                }
-                            }
-                        }
-                        last_position = Some(token.position);
-                        true
-                    });
-                    if let Some(err) = loop_error {
-                        return Err(err);
-                    }
-                    Ok(())
-                };
-
-                match document {
-                    DocumentSource::Text(doc) => {
-                        process_text(doc)?;
-                    }
-                    DocumentSource::StringList(elements) => {
-                        let doc = Self::materialize_string_list(elements);
-                        process_text(&doc)?;
-                    }
+                let position = Self::checked_token_position(row_id, token.position)?;
+                if token_id as usize == builder.posting_lists.len() {
+                    let old_posting_lists_overhead_size = (builder.posting_lists.capacity()
+                        * std::mem::size_of::<PostingListBuilder>())
+                        as u64;
+                    builder.posting_lists.push(
+                        PostingListBuilder::new_with_posting_tail_codec_and_block_size(
+                            true,
+                            posting_tail_codec,
+                            block_size,
+                        ),
+                    );
+                    let new_posting_lists_overhead_size = (builder.posting_lists.capacity()
+                        * std::mem::size_of::<PostingListBuilder>())
+                        as u64;
+                    Self::adjust_tracked_value(
+                        &mut self.memory_size,
+                        old_posting_lists_overhead_size,
+                        new_posting_lists_overhead_size,
+                    );
                 }
+                let posting_list = &mut builder.posting_lists[token_id as usize];
+                let (is_new_doc, delta) =
+                    posting_list.add_occurrence_with_size_delta(doc_id, position)?;
+                if is_new_doc {
+                    self.token_ids.push(token_id);
+                }
+                posting_memory_delta += delta;
+            } else {
+                self.token_ids.push(token_id);
             }
-        } else {
-            {
-                if self.token_ids.capacity() < self.last_token_count {
-                    self.token_ids
-                        .reserve(self.last_token_count - self.token_ids.capacity());
-                }
-                self.token_ids.clear();
-
-                let tokenizer = &mut self.tokenizer;
-                let builder = &mut self.builder;
-                let token_ids = &mut self.token_ids;
-                let mut process_text = |text: &str| -> Result<()> {
-                    doc_length_bytes += text.len();
-                    let mut last_position = None;
-                    let mut loop_error: Option<Error> = None;
-                    tokenizer.for_each_doc_token(text, &mut |token| {
-                        let token_id = builder.tokens.get_or_add(&token.text);
-                        token_ids.push(token_id);
-                        if !discount_overlaps || last_position != Some(token.position) {
-                            match token_num.checked_add(1) {
-                                Some(next) => token_num = next,
-                                None => {
-                                    loop_error = Some(Error::invalid_input(format!(
-                                        "document length overflow for row_id={row_id}"
-                                    )));
-                                    return false;
-                                }
-                            }
-                        }
-                        last_position = Some(token.position);
-                        true
-                    });
-                    if let Some(err) = loop_error {
-                        return Err(err);
-                    }
-                    Ok(())
-                };
-
-                match document {
-                    DocumentSource::Text(doc) => process_text(doc)?,
-                    DocumentSource::StringList(elements) => {
-                        let doc = Self::materialize_string_list(elements);
-                        process_text(&doc)?;
-                    }
-                }
+            if !discount_overlaps || last_position != Some(token.position) {
+                token_num = token_num.checked_add(1).ok_or_else(|| {
+                    Error::invalid_input(format!("document length overflow for row_id={row_id}"))
+                })?;
+            }
+            last_position = Some(token.position);
+            Ok(())
+        };
+        match source {
+            DocumentSource::Tokens(tokens) => tokens.iter().try_for_each(record)?,
+            DocumentSource::Text(text) => {
+                let mut result = Ok(());
+                self.tokenizer.for_each_doc_token(text, &mut |token| {
+                    result = record(token);
+                    result.is_ok()
+                });
+                result?;
             }
         }
         self.adjust_tracked_memory_size(
@@ -2377,7 +2348,6 @@ impl IndexWorker {
             old_doc_memory_size,
             self.builder.docs.memory_size() as u64,
         );
-        self.total_doc_length += doc_length_bytes;
 
         if with_position {
             for &token_id in &self.token_ids {
@@ -2429,19 +2399,6 @@ impl IndexWorker {
         self.last_token_count = self.token_ids.len();
         self.trim_temporary_buffers();
         self.adjust_tracked_memory_size(old_temporary_memory_size, self.temporary_memory_size());
-
-        if self.builder.docs.len() == 1 && self.memory_size > self.worker_memory_limit_bytes {
-            return Err(Error::invalid_input(format!(
-                "single document row_id={} exceeds worker memory limit: {} > {} bytes",
-                row_id, self.memory_size, self.worker_memory_limit_bytes
-            )));
-        }
-
-        if self.builder.docs.len() as u32 == u32::MAX
-            || (!builder_was_empty && self.memory_size >= self.worker_memory_limit_bytes)
-        {
-            self.flush().await?;
-        }
 
         Ok(())
     }
@@ -5946,6 +5903,38 @@ mod tests {
             "expected progress callback for write_merged_metadata"
         );
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn flattened_json_keeps_each_row_in_one_partition() -> Result<()> {
+        let store = Arc::new(LanceIndexStore::new(
+            Arc::new(ObjectStore::memory()),
+            Path::from("json-fts"),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        let docs = (0..4096)
+            .map(|i| format!(r#"{{"{i}":[1,2,3]}}"#))
+            .collect::<Vec<_>>();
+        let batch = make_doc_batch_from_docs(docs.iter().map(|doc| Some(doc.as_str())).collect());
+        let input = RecordBatchStreamAdapter::new(batch.schema(), stream::iter([Ok(batch)]));
+        let mut params = InvertedIndexParams::default()
+            .lance_tokenizer("json".into())
+            .num_workers(1)
+            .memory_limit_mb(1);
+        params.json_tokenizer_mode = Some(JsonTokenizerMode::FlattenedSubDocs);
+        InvertedIndexBuilder::new(params)
+            .update(Box::pin(input), store.as_ref(), None)
+            .await?;
+
+        let index = InvertedIndex::load(store, None, &LanceCache::no_cache()).await?;
+        assert!(index.partition_count() > 1);
+        let mut rows = 0;
+        for partition in &index.partitions {
+            let documents = partition.docs.load_build_docset().await?;
+            rows += documents.num_distinct_rows();
+        }
+        assert_eq!(rows, docs.len());
         Ok(())
     }
 

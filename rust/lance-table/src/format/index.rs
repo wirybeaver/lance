@@ -302,6 +302,27 @@ pub fn index_details_are_row_addrs(details: &prost_types::Any, index_version: i3
 }
 
 impl IndexMetadata {
+    /// Segment bit 0 requires flattened JSON postings and row-local parent links.
+    pub const FLAG_FLATTENED_JSON: u64 = 1 << 0;
+
+    /// Derive requirements from the newly written segment, including after a merge.
+    pub fn features_for_details(details: &prost_types::Any) -> u64 {
+        // Wire projection of InvertedIndexDetails, as for JsonTargetFormat above.
+        #[derive(prost::Message)]
+        struct InvertedFormat {
+            #[prost(int32, optional, tag = "16")]
+            json_tokenizer_mode: Option<i32>,
+        }
+        if IndexDetailsType::from_url(&details.type_url) == Some(IndexDetailsType::Inverted)
+            && let Ok(format) = InvertedFormat::decode(details.value.as_slice())
+            && format.json_tokenizer_mode == Some(1)
+        // FLATTENED_SUB_DOCS
+        {
+            return Self::FLAG_FLATTENED_JSON;
+        }
+        0
+    }
+
     /// Whether the client understands all capabilities declared by this segment.
     pub fn features_supported(&self) -> bool {
         self.index_feature_flags == 0

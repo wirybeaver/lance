@@ -493,6 +493,28 @@ use super::IndexStore;
 pub struct InvertedIndexPlugin;
 
 impl InvertedIndexPlugin {
+    fn validate_documents(index: &InvertedIndex, index_details: &prost_types::Any) -> Result<()> {
+        let details = decode_inverted_details(index_details)?;
+        let expected_granularity = DocumentGranularity::try_from(details.document_granularity)?;
+        let physical_granularity = index.params().get_document_granularity();
+        if physical_granularity != expected_granularity {
+            return Err(Error::index(format!(
+                "FTS document granularity in index details is {expected_granularity:?}, but the physical document schema implies {physical_granularity:?}"
+            )));
+        }
+        let params = index.params();
+        if details.json_tokenizer_mode.unwrap_or_default()
+            != params.json_tokenizer_mode.unwrap_or_default() as i32
+            || (details.json_tokenizer_mode.is_some() || params.json_tokenizer_mode.is_some())
+                && params.lance_tokenizer.as_deref() != Some("json")
+        {
+            return Err(Error::index(
+                "FTS JSON tokenizer mode disagrees with metadata.lance".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Train a segment in the row-address domain, at
     /// [`INVERTED_ROW_ADDR_DOMAIN_VERSION`].
     ///
@@ -526,10 +548,8 @@ impl InvertedIndexPlugin {
     /// The version is the single input that decides the stored layout: the
     /// document identity column follows from it through
     /// [`Self::identity_column_for_version`], so a segment can never be
-    /// labelled one way and written the other. `index_version` must be one
-    /// this build writes for `params` -- either
-    /// [`INVERTED_ROW_ADDR_DOMAIN_VERSION`] or the pre-migration
-    /// [`Self::legacy_index_version`] for them.
+    /// labelled one way and written the other. `index_version` must be
+    /// a version returned by [`Self::write_version`] for these parameters.
     pub async fn train_inverted_index_at_version(
         data: SendableRecordBatchStream,
         index_store: &dyn IndexStore,
@@ -550,11 +570,12 @@ impl InvertedIndexPlugin {
         });
 
         params.validate_format_version()?;
-        let legacy_version = Self::legacy_index_version(&params);
-        if index_version != INVERTED_ROW_ADDR_DOMAIN_VERSION && index_version != legacy_version {
+        let legacy_version = Self::write_version(&params, false);
+        let current_version = INVERTED_ROW_ADDR_DOMAIN_VERSION;
+        if index_version != current_version && index_version != legacy_version {
             return Err(Error::invalid_input(format!(
                 "cannot train an FTS segment at index_version {index_version}: this build \
-                 writes {INVERTED_ROW_ADDR_DOMAIN_VERSION} (the row-address domain) or \
+                 writes {current_version} (the row-address domain) or \
                  {legacy_version} (the pre-migration version for these parameters)"
             )));
         }
@@ -569,6 +590,18 @@ impl InvertedIndexPlugin {
             index_version,
             files,
         })
+    }
+
+    /// Select the manifest version independently of the posting codec.
+    pub fn write_version(params: &InvertedIndexParams, stable_row_ids: bool) -> u32 {
+        if stable_row_ids
+            || params.json_tokenizer_mode
+                == Some(document_tokenizer::JsonTokenizerMode::FlattenedSubDocs)
+        {
+            INVERTED_ROW_ADDR_DOMAIN_VERSION
+        } else {
+            Self::legacy_index_version(params)
+        }
     }
 
     /// The column a segment committed at `index_version` stores its document
@@ -643,11 +676,7 @@ impl TrainingRequest for InvertedIndexTrainingRequest {
         // pre-migration format an older reader still understands -- and
         // naming the version here, before training, is what makes it write
         // that format's `ROW_ID` column too.
-        self.index_version = if stable_row_ids {
-            INVERTED_ROW_ADDR_DOMAIN_VERSION
-        } else {
-            InvertedIndexPlugin::legacy_index_version(&self.parameters)
-        };
+        self.index_version = InvertedIndexPlugin::write_version(&self.parameters, stable_row_ids);
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -751,14 +780,7 @@ impl InvertedIndexPlugin {
                     .await?
             }
         };
-        let details = decode_inverted_details(index_details)?;
-        let expected_granularity = DocumentGranularity::try_from(details.document_granularity)?;
-        let physical_granularity = index.params().get_document_granularity();
-        if physical_granularity != expected_granularity {
-            return Err(Error::index(format!(
-                "FTS document granularity in index details is {expected_granularity:?}, but the physical document schema implies {physical_granularity:?}"
-            )));
-        }
+        Self::validate_documents(&index, index_details)?;
         Ok(index)
     }
 
@@ -847,14 +869,7 @@ impl ScalarIndexPlugin for InvertedIndexPlugin {
         let index = InvertedIndex::load(index_store, frag_reuse_index, cache)
             .in_domain_of_version(index_version)
             .await?;
-        let details = decode_inverted_details(index_details)?;
-        let expected_granularity = DocumentGranularity::try_from(details.document_granularity)?;
-        let physical_granularity = index.params().get_document_granularity();
-        if physical_granularity != expected_granularity {
-            return Err(Error::index(format!(
-                "FTS document granularity in index details is {expected_granularity:?}, but the physical document schema implies {physical_granularity:?}"
-            )));
-        }
+        Self::validate_documents(&index, index_details)?;
         Ok(index as Arc<dyn ScalarIndex>)
     }
 
@@ -873,14 +888,7 @@ impl ScalarIndexPlugin for InvertedIndexPlugin {
         let index = InvertedIndex::load_with_remapping(index_store, frag_reuse_index, cache)
             .in_domain_of_version(index_version)
             .await?;
-        let details = decode_inverted_details(index_details)?;
-        let expected_granularity = DocumentGranularity::try_from(details.document_granularity)?;
-        let physical_granularity = index.params().get_document_granularity();
-        if physical_granularity != expected_granularity {
-            return Err(Error::index(format!(
-                "FTS document granularity in index details is {expected_granularity:?}, but the physical document schema implies {physical_granularity:?}"
-            )));
-        }
+        Self::validate_documents(&index, index_details)?;
         Ok(index as Arc<dyn ScalarIndex>)
     }
 

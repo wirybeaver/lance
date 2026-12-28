@@ -155,6 +155,37 @@ impl DeepSizeOf for InvertedIndex {
 }
 
 impl InvertedIndex {
+    fn document_granularity(
+        partitions: &[Arc<InvertedPartition>],
+        params: &InvertedIndexParams,
+    ) -> Result<DocumentGranularity> {
+        let Some(first) = partitions.first() else {
+            return Ok(DocumentGranularity::Row);
+        };
+        let rank = first.docs.coordinate_rank();
+        if partitions
+            .iter()
+            .any(|part| part.docs.coordinate_rank() != rank)
+        {
+            return Err(Error::index(
+                "FTS partitions have inconsistent document coordinate ranks".to_string(),
+            ));
+        }
+        if params.json_tokenizer_mode == Some(JsonTokenizerMode::FlattenedSubDocs) {
+            if rank != 2 {
+                return Err(Error::index(
+                    "flattened JSON requires node and parent IDs".to_string(),
+                ));
+            }
+            return Ok(DocumentGranularity::Row);
+        }
+        Ok(if rank == 0 {
+            DocumentGranularity::Row
+        } else {
+            DocumentGranularity::ListElement
+        })
+    }
+
     /// Reject a segment whose `docs.lance` names its identity column for one
     /// domain while the manifest declares the other.
     ///
@@ -942,24 +973,7 @@ impl InvertedIndex {
                     .await?;
                 partitions.sort_by_key(|part| part.id());
 
-                let coordinate_rank = partitions
-                    .first()
-                    .map(|partition| partition.docs.coordinate_rank())
-                    .unwrap_or(0);
-                if partitions
-                    .iter()
-                    .any(|partition| partition.docs.coordinate_rank() != coordinate_rank)
-                {
-                    return Err(Error::index(
-                        "FTS partitions have inconsistent document coordinate ranks".to_string(),
-                    ));
-                }
-                params.document_granularity = if coordinate_rank == 0 {
-                    DocumentGranularity::Row
-                } else {
-                    DocumentGranularity::ListElement
-                };
-
+                params.document_granularity = Self::document_granularity(&partitions, &params)?;
                 Self::check_identity_domain(&partitions, results_are_row_addresses)?;
 
                 let tokenizer = params.build()?;
@@ -1084,24 +1098,7 @@ impl InvertedIndex {
                     .await?;
                 partitions.sort_by_key(|part| part.id());
 
-                let coordinate_rank = partitions
-                    .first()
-                    .map(|partition| partition.docs.coordinate_rank())
-                    .unwrap_or(0);
-                if partitions
-                    .iter()
-                    .any(|partition| partition.docs.coordinate_rank() != coordinate_rank)
-                {
-                    return Err(Error::index(
-                        "FTS partitions have inconsistent document coordinate ranks".to_string(),
-                    ));
-                }
-                params.document_granularity = if coordinate_rank == 0 {
-                    DocumentGranularity::Row
-                } else {
-                    DocumentGranularity::ListElement
-                };
-
+                params.document_granularity = Self::document_granularity(&partitions, &params)?;
                 Self::check_identity_domain(&partitions, results_are_row_addresses)?;
 
                 let tokenizer = params.build()?;
