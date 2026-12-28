@@ -13,6 +13,7 @@ mod impact;
 mod index;
 mod iter;
 pub mod json;
+pub mod json_match;
 /// Brute-force scoring reference for tests and benches. Never built normally; see
 /// the module docs for the gating.
 #[cfg(any(test, feature = "test-oracle"))]
@@ -59,6 +60,28 @@ pub use scorer::{CombinedFieldsBM25Scorer, MemBM25Scorer, Scorer};
 pub use tokenizer::*;
 
 use crate::scalar::inverted::query::{FtsSearchParams, Operator, Tokens, uses_fuzzy_expansion};
+
+fn merge_row_scores(scores: &mut HashMap<u64, f32>, hits: impl IntoIterator<Item = (u64, f32)>) {
+    for (row, score) in hits {
+        scores
+            .entry(row)
+            .and_modify(|best| *best = best.max(score))
+            .or_insert(score);
+    }
+}
+
+fn top_scored_rows(rows: impl IntoIterator<Item = (u64, f32)>, limit: usize) -> Vec<(u64, f32)> {
+    let mut rows = rows.into_iter().collect::<Vec<_>>();
+    let by_score = |(id_a, a): &(u64, f32), (id_b, b): &(u64, f32)| {
+        b.total_cmp(a).then_with(|| id_a.cmp(id_b))
+    };
+    if rows.len() > limit {
+        rows.select_nth_unstable_by(limit, by_score);
+        rows.truncate(limit);
+    }
+    rows.sort_unstable_by(by_score);
+    rows
+}
 
 /// Canonical token vocabulary and BM25 statistics for one indexed query leaf.
 ///
@@ -110,7 +133,7 @@ impl PreparedBm25Query {
     ///     (0..tokens.len()).map(|i| tokens.position(i)).collect(),
     ///     (0..tokens.len()).map(|i| tokens.term_group(i)).collect(),
     ///     tokens.token_type().clone(),
-    /// )?;
+    /// )?.with_json_predicates(tokens.json_predicates().to_vec());
     /// let scorer = prepared.scorer();
     /// Ok(PreparedBm25Query::from_parts(
     ///     Arc::new(decoded),

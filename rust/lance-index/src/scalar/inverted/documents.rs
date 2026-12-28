@@ -2212,6 +2212,21 @@ impl PartitionDocuments {
             <= (SPARSE_DOCUMENT_READ_PERCENT as u128).saturating_mul(self.num_docs as u128)
     }
 
+    /// Resolve every document of the selected rows without loading scoring lengths.
+    pub(crate) async fn resolve_row_keys(
+        &self,
+        rows: &RowAddrTreeMap,
+    ) -> Result<Vec<(u64, Vec<u32>)>> {
+        let projection = self.address_projection().await?;
+        let lookup = projection.doc_ids_by_address().await?;
+        let ids = lookup
+            .matching_doc_ids(&projection, rows)
+            .into_iter()
+            .map(DocId::new)
+            .collect::<Vec<_>>();
+        self.resolve_document_keys(&ids).await
+    }
+
     /// Resolve final global top-k DocIds to their logical FTS document keys.
     pub(crate) async fn resolve_document_keys(
         &self,

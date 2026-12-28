@@ -11,7 +11,9 @@ use std::sync::OnceLock;
 
 use lance_core::{Error, Result};
 use lance_index::scalar::inverted::InvertedIndex;
-use lance_index::scalar::inverted::document_tokenizer::{DocType, JsonTokenizer, LanceTokenizer};
+use lance_index::scalar::inverted::document_tokenizer::{
+    DocType, JsonTokenizer, JsonTokenizerMode, LanceTokenizer,
+};
 use lance_index::scalar::inverted::query::{FtsQuery, Tokens, try_collect_query_tokens};
 use lance_index::scalar::inverted::tokenizer::document_tokenizer::TextTokenizer;
 use lance_tokenizer::{SimpleTokenizer, TextAnalyzer};
@@ -144,7 +146,9 @@ pub(super) fn tokenizer_for_match_query_from_base(
     // Preserve the legacy explicit-fuzzy behavior, while AUTO fuzziness uses
     // the index analyzer so its source terms share the indexed vocabulary's
     // normalization and filtering.
-    if !matches!(fuzziness, Some(distance) if distance > 0) {
+    if !matches!(fuzziness, Some(distance) if distance > 0)
+        || base.json_tokenizer_mode() == Some(JsonTokenizerMode::FlattenedSubDocs)
+    {
         return base.box_clone();
     }
 

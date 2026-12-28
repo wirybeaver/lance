@@ -18,7 +18,7 @@ use rayon::prelude::*;
 
 use super::{
     InvertedIndex, PreparedBm25Query,
-    document_tokenizer::{DocType, JsonTokenizer, LanceTokenizer},
+    document_tokenizer::{DocType, JsonTokenizer, JsonTokenizerMode, LanceTokenizer},
     documents::{
         CachedRowAddressOrder, DocId, DocLengths, DocVisibility, OrderedRowAddressProjection,
         PartitionDocuments, ResidentAddressProjection, RowAddressProjectionOrderError,
@@ -4031,14 +4031,17 @@ pub(super) fn tokenize_leaf(
     // the same normalization and filtering as the indexed vocabulary.
     let is_explicit_fuzzy_match = matches!(leaf, LeafQuery::Match(_))
         && matches!(params.fuzziness, Some(distance) if distance > 0);
-    let mut tokenizer = if is_explicit_fuzzy_match {
+    let index_tokenizer = index.tokenizer();
+    let mut tokenizer = if is_explicit_fuzzy_match
+        && index_tokenizer.json_tokenizer_mode() != Some(JsonTokenizerMode::FlattenedSubDocs)
+    {
         let analyzer = TextAnalyzer::from(SimpleTokenizer::default());
-        match index.tokenizer().doc_type() {
+        match index_tokenizer.doc_type() {
             DocType::Text => Box::new(TextTokenizer::new(analyzer)) as Box<dyn LanceTokenizer>,
-            DocType::Json => Box::new(JsonTokenizer::new(analyzer)) as Box<dyn LanceTokenizer>,
+            DocType::Json => Box::new(JsonTokenizer::new(analyzer)),
         }
     } else {
-        index.tokenizer()
+        index_tokenizer
     };
     try_collect_query_tokens(leaf.terms(), &mut tokenizer)
 }
@@ -4655,6 +4658,9 @@ async fn compound_search_impl(
     if limit == 0 {
         return Ok((Vec::new(), Vec::new()));
     }
+    let should_collapse_rows = indices.first().is_some_and(|index| {
+        index.params().json_tokenizer_mode == Some(JsonTokenizerMode::FlattenedSubDocs)
+    });
     let (plan, leaves) = prepare_compound_query(
         indices,
         query,
@@ -4665,6 +4671,34 @@ async fn compound_search_impl(
     )
     .await?;
     prefilter.wait_for_ready().await?;
+    if should_collapse_rows {
+        let mut row_leaves = Vec::with_capacity(leaves.len());
+        for leaf in &leaves {
+            let mut rows = Vec::new();
+            let mut params = leaf.params.as_ref().clone();
+            params.limit = None;
+            let params = Arc::new(params);
+            for index in indices {
+                let (ids, scores) = index
+                    .bm25_search_prepared(
+                        leaf.query.clone(),
+                        params.clone(),
+                        leaf.operator,
+                        prefilter.clone(),
+                        metrics.clone(),
+                    )
+                    .await?;
+                rows.extend(ids.into_iter().zip(scores));
+            }
+            row_leaves.push(rows);
+        }
+        let (rows, scores) = materialized_compound_top_k(query, row_leaves, limit)?;
+        return Ok(rows
+            .into_iter()
+            .zip(scores)
+            .filter(|(_, s)| initial_score_floor.is_none_or(|floor| *s > floor))
+            .unzip());
+    }
     let mask = prefilter.mask();
     let competitive_score = Arc::new(CompetitiveScore::default());
     if let Some(score_floor) = initial_score_floor {
