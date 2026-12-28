@@ -49,6 +49,8 @@ class Index:
     metadata: Dict[str, str] = dataclasses.field(default_factory=dict)
     """Generic metadata attached to this segment. Preserved verbatim, including
     keys this library does not understand."""
+    index_feature_flags: int = 0
+    """Capabilities required to use this segment in addition to its version."""
 
 
 class IndexInformation(TypedDict):

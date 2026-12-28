@@ -1503,6 +1503,7 @@ async fn test_commit_existing_index_segments_rejects_mixed_index_detail_types() 
             prost_types::Any::from_msg(&BTreeIndexDetails::default()).unwrap(),
         )),
         index_version: IndexType::BTree.version(),
+        index_feature_flags: 0,
         created_at: Some(chrono::Utc::now()),
         base_id: None,
         files: seg0.files.clone(),
@@ -2202,6 +2203,7 @@ async fn test_commit_existing_index_segments_removes_empty_segment() {
 /// could have read the index never gets the chance.
 #[rstest]
 #[case::newer_version(UnreadableIndexKind::NewerVersion)]
+#[case::unknown_feature(UnreadableIndexKind::UnknownFeature)]
 #[case::unknown_type(UnreadableIndexKind::UnknownType)]
 #[case::reserved_field(UnreadableIndexKind::ReservedField)]
 #[tokio::test]

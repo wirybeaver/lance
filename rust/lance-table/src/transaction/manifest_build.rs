@@ -1899,6 +1899,25 @@ impl Transaction {
                 }
             }
         }
+        for previous in original_indices
+            .iter()
+            .filter(|idx| !idx.features_supported())
+        {
+            if let Some(retained) = final_indices.iter().find(|idx| idx.uuid == previous.uuid)
+                && (retained.index_feature_flags != previous.index_feature_flags
+                    || retained.fragment_bitmap.as_ref().is_some_and(|coverage| {
+                        previous
+                            .fragment_bitmap
+                            .as_ref()
+                            .is_none_or(|old| !coverage.is_subset(old))
+                    }))
+            {
+                return Err(Error::not_supported(format!(
+                    "cannot change the features or extend coverage of unsupported index {}",
+                    previous.uuid
+                )));
+            }
+        }
         drop(original_indices);
 
         let cleaned_fragment_ids = Self::normalize_fragments(&mut final_fragments)?;
@@ -2213,6 +2232,7 @@ impl Transaction {
             writes_zone_write_seeds_version_config(&self.operation),
         )?;
 
+        crate::feature_flags::apply_index_feature_flags(&mut manifest, &final_indices);
         apply_index_object_metadata_flag(&mut manifest, &final_indices);
         #[cfg(test)]
         LAST_CLUSTERING_VISITS.with(|cell| cell.set(changed_clustering_references.visits()));
@@ -7047,6 +7067,7 @@ mod tests {
                 fragment_bitmap: Some(RoaringBitmap::from_iter(frags.iter().copied())),
                 index_details: None,
                 index_version: 0,
+                index_feature_flags: 0,
                 created_at: None,
                 base_id: None,
                 files: None,

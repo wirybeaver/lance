@@ -1289,6 +1289,7 @@ async fn train_model_segment(
             built.target_partition_size,
         ))),
         index_version: params.index_type().version(),
+        index_feature_flags: 0,
         created_at: Some(Utc::now()),
         base_id: None,
         files: Some(built.files),
@@ -1705,6 +1706,7 @@ async fn merge_vector_segments(
             ))
         }),
         index_version: last.index_version,
+        index_feature_flags: 0,
         created_at: Some(Utc::now()),
         base_id: None,
         files: Some(files),

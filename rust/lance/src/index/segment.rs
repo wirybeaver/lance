@@ -175,6 +175,9 @@ pub(crate) fn segment_has_vector_details(segment: &IndexMetadata) -> bool {
 /// Segments without details predate type URLs and remain readable through the
 /// legacy file-based detection in the index open paths.
 pub(crate) fn index_type_is_known(index: &IndexMetadata) -> bool {
+    if !index.features_supported() {
+        return false;
+    }
     is_system_index(index)
         || index
             .index_details

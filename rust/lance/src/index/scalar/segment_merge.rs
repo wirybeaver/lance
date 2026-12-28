@@ -176,6 +176,7 @@ impl<'a> SegmentMerge<'a> {
             fragment_bitmap: Some(fragment_bitmap),
             index_details: Some(Arc::new(created_index.index_details)),
             index_version: created_index.index_version as i32,
+            index_feature_flags: 0,
             created_at: Some(chrono::Utc::now()),
             base_id: None,
             files: Some(index_files_to_table(created_index.files)),

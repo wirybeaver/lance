@@ -435,6 +435,7 @@ impl<'a> ApplyState<'a> {
             manifest.schema.verify_primary_key()?;
         }
         inherit_sticky_feature_flags(&mut manifest, current_manifest)?;
+        crate::feature_flags::apply_index_feature_flags(&mut manifest, &indices);
         apply_index_object_metadata_flag(&mut manifest, &indices);
         if publishes_frag_reuse {
             frag_reuse_history::set_feature_flags(&mut manifest, &indices);

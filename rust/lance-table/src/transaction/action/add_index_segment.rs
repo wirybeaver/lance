@@ -186,6 +186,7 @@ impl AddIndexSegment {
             fragment_bitmap,
             index_details: self.parts.index_details.clone(),
             index_version: self.parts.index_version,
+            index_feature_flags: 0,
             created_at: self.parts.created_at,
             base_id,
             files: (!self.parts.files.is_empty()).then(|| self.parts.files.clone()),

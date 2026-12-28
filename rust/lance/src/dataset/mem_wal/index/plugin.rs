@@ -281,6 +281,7 @@ impl GenerationWrite<'_> {
             fragment_bitmap: Some(self.dataset.table_state.fragment_bitmap.as_ref().clone()),
             index_details: Some(Arc::new(index_details)),
             index_version,
+            index_feature_flags: 0,
             created_at: Some(chrono::Utc::now()),
             base_id: None,
             files: None,

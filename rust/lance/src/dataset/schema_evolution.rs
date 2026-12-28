@@ -7584,6 +7584,7 @@ mod test {
                 fragment_bitmap: Some(dataset.table_state.fragment_bitmap.as_ref().clone()),
                 index_details: None,
                 index_version: 0,
+                index_feature_flags: 0,
                 created_at: None,
                 base_id: None,
                 files: None,

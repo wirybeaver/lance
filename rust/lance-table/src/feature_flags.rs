@@ -192,9 +192,6 @@ pub const FLAG_DECIMAL32_AND_DECIMAL64: u64 = 1 << 23;
 /// none do. A client that knows this bit refuses only the individual segments
 /// whose declared flags it does not recognize, falling back to a scan of the
 /// fragments they cover.
-///
-/// Reserved ahead of its implementation. This build masks the bit out in
-/// `supported_flags_when`, so it refuses to read or write a table that sets it.
 pub const FLAG_INDEX_FEATURE_FLAGS: u64 = 1 << 24;
 /// The first bit that is unknown as a feature flag
 pub const FLAG_UNKNOWN: u64 = 1 << 25;
@@ -600,8 +597,8 @@ pub fn apply_feature_flags(
     // A Manifest only points at its index section, so index-dependent flags
     // cannot be derived here. Carry them across the reset so a second call from
     // write_manifest_file preserves the flags already derived from the index list.
-    let covering_flags =
-        (manifest.reader_feature_flags | manifest.writer_feature_flags) & COVERING_FLAGS;
+    let index_flags = (manifest.reader_feature_flags | manifest.writer_feature_flags)
+        & (COVERING_FLAGS | FLAG_INDEX_FEATURE_FLAGS);
     let row_addr_indices = manifest.writer_feature_flags & FLAG_ROW_ADDR_INDICES;
     // Same carry for the index section's clustering references and generic
     // metadata, which `build_manifest` derives from the index list.
@@ -718,8 +715,8 @@ pub fn apply_feature_flags(
     }
     manifest.writer_feature_flags |= object_metadata;
 
-    manifest.reader_feature_flags |= covering_flags;
-    manifest.writer_feature_flags |= covering_flags;
+    manifest.reader_feature_flags |= index_flags;
+    manifest.writer_feature_flags |= index_flags;
     manifest.writer_feature_flags |= row_addr_indices;
     manifest.reader_feature_flags |= sticky_paired_flags;
     manifest.writer_feature_flags |= sticky_paired_flags;
@@ -743,6 +740,16 @@ pub fn apply_decimal32_and_decimal64_feature_flag(manifest: &mut Manifest) {
     if first_decimal32_or_decimal64_field(&manifest.schema).is_some() {
         manifest.reader_feature_flags |= FLAG_DECIMAL32_AND_DECIMAL64;
         manifest.writer_feature_flags |= FLAG_DECIMAL32_AND_DECIMAL64;
+    }
+}
+
+/// Set the paired manifest bits exactly while the snapshot retains a flagged segment.
+pub fn apply_index_feature_flags(manifest: &mut Manifest, indices: &[IndexMetadata]) {
+    manifest.reader_feature_flags &= !FLAG_INDEX_FEATURE_FLAGS;
+    manifest.writer_feature_flags &= !FLAG_INDEX_FEATURE_FLAGS;
+    if indices.iter().any(|index| index.index_feature_flags != 0) {
+        manifest.reader_feature_flags |= FLAG_INDEX_FEATURE_FLAGS;
+        manifest.writer_feature_flags |= FLAG_INDEX_FEATURE_FLAGS;
     }
 }
 
@@ -913,7 +920,7 @@ fn supported_flags_when(
     mark_supported(&mut supported, FLAG_ZONE_WRITE_SEEDS, true);
     mark_supported(&mut supported, FLAG_OBJECT_METADATA, true);
     mark_supported(&mut supported, FLAG_BTREE_KEY_LAYOUT, false);
-    mark_supported(&mut supported, FLAG_INDEX_FEATURE_FLAGS, false);
+    mark_supported(&mut supported, FLAG_INDEX_FEATURE_FLAGS, true);
     supported
 }
 
@@ -1300,17 +1307,31 @@ mod tests {
     }
 
     #[test]
-    fn test_index_feature_flags_flag_is_reserved_and_paired() {
-        assert_eq!(FLAG_INDEX_FEATURE_FLAGS, 1 << 24);
-        assert!(!can_read_dataset(FLAG_INDEX_FEATURE_FLAGS));
-        assert!(!can_write_dataset(FLAG_INDEX_FEATURE_FLAGS));
+    fn index_feature_flags_follow_retained_segments() {
         let mut manifest = empty_manifest();
-        manifest.reader_feature_flags = FLAG_INDEX_FEATURE_FLAGS;
-        manifest.writer_feature_flags = FLAG_INDEX_FEATURE_FLAGS;
-        let error = ensure_can_read_manifest(&manifest).unwrap_err();
-        assert!(matches!(error, Error::NotSupported { .. }), "{error}");
-        let error = ensure_can_write_manifest(&manifest).unwrap_err();
-        assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+        let mut segment = IndexMetadata::try_from(crate::format::pb::IndexMetadata {
+            uuid: Some((&uuid::Uuid::new_v4()).into()),
+            ..Default::default()
+        })
+        .unwrap();
+        segment.index_feature_flags = 1 << 63;
+        apply_index_feature_flags(&mut manifest, &[segment]);
+        assert_eq!(
+            manifest.reader_feature_flags & FLAG_INDEX_FEATURE_FLAGS,
+            FLAG_INDEX_FEATURE_FLAGS
+        );
+        assert_eq!(
+            manifest.writer_feature_flags & FLAG_INDEX_FEATURE_FLAGS,
+            FLAG_INDEX_FEATURE_FLAGS
+        );
+        ensure_can_read_manifest(&manifest).unwrap();
+        ensure_can_write_manifest(&manifest).unwrap();
+        apply_index_feature_flags(&mut manifest, &[]);
+        assert_eq!(
+            (manifest.reader_feature_flags | manifest.writer_feature_flags)
+                & FLAG_INDEX_FEATURE_FLAGS,
+            0
+        );
 
         for (reader, writer) in [(FLAG_INDEX_FEATURE_FLAGS, 0), (0, FLAG_INDEX_FEATURE_FLAGS)] {
             let mut manifest = empty_manifest();

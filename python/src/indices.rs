@@ -607,6 +607,7 @@ async fn do_load_shuffled_vectors(
             prost_types::Any::from_msg(&lance_index::pb::VectorIndexDetails::default()).unwrap(),
         )),
         index_version: IndexType::IvfPq.version(),
+        index_feature_flags: 0,
         created_at: Some(Utc::now()),
         base_id: None,
         files: Some(files),

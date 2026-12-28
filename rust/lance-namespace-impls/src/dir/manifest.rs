@@ -1558,6 +1558,7 @@ impl ManifestNamespace {
             fragment_bitmap: Some(fragment_bitmap.clone()),
             index_details: Some(Arc::new(trained_index.created_index.index_details)),
             index_version: trained_index.created_index.index_version as i32,
+            index_feature_flags: 0,
             created_at: None,
             base_id: None,
             files: Some(index_files_to_table(trained_index.created_index.files)),

@@ -690,6 +690,7 @@ pub fn new_mem_wal_index_meta(
             &pb::MemWalIndexDetails::from(&details),
         )?)),
         index_version: 0,
+        index_feature_flags: 0,
         created_at: Some(chrono::Utc::now()),
         base_id: None,
         // Memory WAL index is inline (no files)
