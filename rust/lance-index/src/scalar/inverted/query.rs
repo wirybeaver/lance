@@ -5,6 +5,7 @@ use crate::scalar::inverted::DocumentGranularity;
 use crate::scalar::inverted::document_tokenizer::{DocType, JsonTokenizerMode};
 use crate::scalar::inverted::tokenizer::document_tokenizer::LanceTokenizer;
 use lance_core::{Error, Result};
+use roaring::RoaringBitmap;
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
@@ -1402,18 +1403,67 @@ fn finish_tokens(
     }
 }
 
+/// Match one source row, propagating tokenization errors. Flattened JSON
+/// predicates meet at their deepest shared array element. Terms in the
+/// same query group are alternatives.
+///
+/// ```
+/// use lance_index::scalar::InvertedIndexParams;
+/// use lance_index::scalar::inverted::query::{
+///     collect_query_tokens, document_matches_query, Operator,
+/// };
+///
+/// let mut tokenizer = InvertedIndexParams::default().build()?;
+/// let tokens = collect_query_tokens("alpha beta", &mut tokenizer);
+/// assert!(document_matches_query("alpha beta", &mut tokenizer, &tokens, Operator::And)?);
+/// # Ok::<(), lance_core::Error>(())
+/// ```
+pub fn document_matches_query(
+    text: &str,
+    tokenizer: &mut Box<dyn LanceTokenizer>,
+    query_tokens: &Tokens,
+    operator: Operator,
+) -> Result<bool> {
+    if tokenizer.json_tokenizer_mode() == Some(JsonTokenizerMode::FlattenedSubDocs) {
+        let mut hits = super::json_match::JsonMatch::new(query_tokens, operator)?;
+        for node in tokenizer.documents_with_parents(text)? {
+            hits.add_node(0, node.id, node.parent);
+            for token in node.tokens {
+                for &i in query_tokens.token_indices(&token.text) {
+                    hits.add_hit(i, 0, node.id, 1.0);
+                }
+            }
+        }
+        return Ok(!hits.finish()?.is_empty());
+    }
+    let mut stream = tokenizer.token_stream_for_doc(text);
+    let mut remaining = (operator == Operator::And).then(|| {
+        (0..query_tokens.len())
+            .map(|index| query_tokens.term_group(index))
+            .collect::<RoaringBitmap>()
+    });
+    while let Some(token) = stream.try_next().map_err(Error::invalid_input)? {
+        for &i in query_tokens.token_indices(&token.text) {
+            let Some(groups) = &mut remaining else {
+                return Ok(true);
+            };
+            groups.remove(query_tokens.term_group(i));
+            if groups.is_empty() {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Return whether any query token matches, treating tokenization errors as no match.
+#[deprecated(note = "use document_matches_query to propagate tokenization errors")]
 pub fn has_query_token(
     text: &str,
     tokenizer: &mut Box<dyn LanceTokenizer>,
     query_tokens: &Tokens,
 ) -> bool {
-    let mut stream = tokenizer.token_stream_for_doc(text);
-    while let Some(token) = stream.next() {
-        if query_tokens.contains(&token.text) {
-            return true;
-        }
-    }
-    false
+    document_matches_query(text, tokenizer, query_tokens, Operator::Or).unwrap_or(false)
 }
 
 fn fill_match_query_columns(
@@ -1516,6 +1566,24 @@ pub fn fill_fts_query_column(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scalar::InvertedIndexParams;
+
+    #[test]
+    fn test_document_match_query_position_alternatives() {
+        let mut tokenizer = InvertedIndexParams::default().build().unwrap();
+        let tokens = Tokens::with_positions(
+            vec!["red".to_string(), "blue".to_string(), "shoe".to_string()],
+            vec![0, 0, 1],
+            DocType::Text,
+        );
+        assert!(
+            document_matches_query("blue shoe", &mut tokenizer, &tokens, Operator::And).unwrap()
+        );
+        assert!(
+            !document_matches_query("red blue", &mut tokenizer, &tokens, Operator::And).unwrap()
+        );
+        assert!(document_matches_query("red blue", &mut tokenizer, &tokens, Operator::Or).unwrap());
+    }
 
     #[rstest::rstest]
     #[case::ngram(

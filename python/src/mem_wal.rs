@@ -30,6 +30,7 @@ use lance::dataset::mem_wal::{
 };
 use lance::dataset::scanner::DatasetRecordBatchStream;
 use lance_arrow::deepcopy::deep_copy_batch;
+use lance_arrow::json::{convert_json_columns, has_arrow_json_fields};
 use lance_index::mem_wal::{
     CompactedSsTable as LanceCompactedSsTable, ShardingField, ShardingSpec,
 };
@@ -313,6 +314,17 @@ impl PyShardWriter {
             // children, so buffered batches cannot retain those foreign owners.
             let batch = deep_copy_batch(&batch?)
                 .map_err(|e| PyIOError::new_err(format!("Failed to copy batch: {e}")))?;
+            // Account for the JSONB buffers that MemWAL will actually store.
+            let batch = if batch
+                .schema()
+                .fields()
+                .iter()
+                .any(|f| has_arrow_json_fields(f))
+            {
+                convert_json_columns(&batch).map_err(|e| PyValueError::new_err(e.to_string()))?
+            } else {
+                batch
+            };
             buffer
                 .push(batch)
                 .map_err(|e| PyIOError::new_err(e.to_string()))?;

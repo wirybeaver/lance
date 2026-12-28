@@ -326,6 +326,11 @@ impl IndexMetadata {
     /// Whether the client understands all capabilities declared by this segment.
     pub fn features_supported(&self) -> bool {
         self.index_feature_flags == 0
+            || (self.index_feature_flags == Self::FLAG_FLATTENED_JSON
+                && self.index_details.as_ref().is_some_and(|details| {
+                    IndexDetailsType::from_url(&details.type_url)
+                        == Some(IndexDetailsType::Inverted)
+                }))
     }
 
     /// Returns the run-optimized serialized size of this fragment bitmap.

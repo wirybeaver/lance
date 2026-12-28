@@ -61,6 +61,15 @@ pub use tokenizer::*;
 
 use crate::scalar::inverted::query::{FtsSearchParams, Operator, Tokens, uses_fuzzy_expansion};
 
+pub(crate) fn collapse_scored_rows(
+    rows: impl IntoIterator<Item = (u64, f32)>,
+    limit: usize,
+) -> Vec<(u64, f32)> {
+    let mut scores_by_row_id = HashMap::new();
+    merge_row_scores(&mut scores_by_row_id, rows);
+    top_scored_rows(scores_by_row_id, limit)
+}
+
 fn merge_row_scores(scores: &mut HashMap<u64, f32>, hits: impl IntoIterator<Item = (u64, f32)>) {
     for (row, score) in hits {
         scores
@@ -1078,6 +1087,14 @@ mod tests {
     use lance_core::{ROW_ID, utils::tempfile::TempDir};
     use lance_io::object_store::ObjectStore;
     use rstest::rstest;
+
+    #[test]
+    fn test_row_limit_applies_after_max_score_deduplication() {
+        assert_eq!(
+            collapse_scored_rows([(3, 2.0), (1, 3.0), (1, 4.0), (2, 2.0)], 2),
+            vec![(1, 4.0), (2, 2.0)],
+        );
+    }
 
     #[test]
     fn test_sync_df_kill_switch_parser() {

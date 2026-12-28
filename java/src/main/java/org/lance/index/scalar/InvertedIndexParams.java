@@ -57,6 +57,7 @@ public final class InvertedIndexParams {
     private Integer maxNgramLength;
     private Boolean prefixOnly;
     private Integer blockSize = 128;
+    private JsonTokenizerMode jsonTokenizerMode;
     private Boolean splitIdentifiers;
     private Boolean splitOnNumerics;
     private Boolean preserveOriginal;
@@ -307,6 +308,14 @@ public final class InvertedIndexParams {
     }
 
     /**
+     * Select JSON document boundaries. The default is {@link JsonTokenizerMode#SINGLE_DOCUMENT}.
+     */
+    public Builder jsonTokenizerMode(JsonTokenizerMode mode) {
+      this.jsonTokenizerMode = Objects.requireNonNull(mode, "jsonTokenizerMode must not be null");
+      return this;
+    }
+
+    /**
      * Configure whether code identifiers are split into subwords.
      *
      * <p>This option is valid only with the {@code code} analyzer.
@@ -523,6 +532,9 @@ public final class InvertedIndexParams {
       }
       if (prefixOnly != null) {
         params.put("prefix_only", prefixOnly);
+      }
+      if (jsonTokenizerMode != null) {
+        params.put("json_tokenizer_mode", jsonTokenizerMode.toRustString());
       }
       if (splitIdentifiers != null) {
         params.put("split_identifiers", splitIdentifiers);

@@ -7246,6 +7246,102 @@ def test_nested_field_bitmap_index(tmp_path):
     assert results.num_rows == 51  # 34 + 17 from new data
 
 
+def test_flattened_json_match_paths(tmp_path):
+    documents = [
+        '{"a..b":1}',
+        '{"a":[{"b":1}], "":{"[0]":1}}',
+        r'{"a":[{"b":2},{"b":1}], "\\e":{"[0]":1}}',
+        '{"a":"x,number,1"}',
+        '{"a,str,x":1}',
+        '{"orders":[{"items":[{"size":42},{"color":"red"}],"coupons":["VIP"]}]}',
+        '{"orders":[{"items":[{"size":42,"color":"red"}]},{"coupons":["VIP"]}]}',
+        '{"orders":[{"items":[{"size":42,"color":"red"}],"coupons":["VIP"]}]}',
+    ]
+    table = pa.table(
+        {"doc": pa.array(documents, type=pa.json_()), "id": range(len(documents))}
+    )
+    dataset = lance.write_dataset(table, tmp_path)
+    dataset.create_scalar_index(
+        "doc",
+        index_type="INVERTED",
+        json_tokenizer_mode="flattened_sub_docs",
+        base_tokenizer="raw",
+    )
+
+    def matched_ids(query):
+        matches = dataset.to_table(columns=["id"], full_text_query=query)
+        return sorted(matches["id"].to_pylist())
+
+    assert matched_ids(MatchQuery(r"a\.\.b,number,1", "doc")) == [0]
+    assert matched_ids(MatchQuery("a[*].b,number,1", "doc")) == [1, 2]
+    assert matched_ids(MatchQuery("a[0].b,number,1", "doc")) == [1]
+    assert matched_ids(MatchQuery(r"\e.\[0\],number,1", "doc")) == [1]
+    assert matched_ids(MatchQuery(r"\\e.\[0\],number,1", "doc")) == [2]
+    assert matched_ids(MatchQuery("a,str,x,number,1", "doc")) == [3]
+    assert matched_ids(MatchQuery(r"a\,str\,x,number,1", "doc")) == [4]
+    query = (
+        "orders[*].items[*].size,number,42;orders[*].items[*].color,str,red;"
+        "orders[*].coupons[*],str,VIP"
+    )
+    assert matched_ids(MatchQuery(query, "doc", operator=FullTextOperator.AND)) == [7]
+
+
+def test_flattened_json_requires_json_tokenizer(tmp_path):
+    dataset = lance.write_dataset(pa.table({"doc": ["ordinary text"]}), tmp_path)
+    with pytest.raises(ValueError, match="flattened_sub_docs"):
+        dataset.create_scalar_index(
+            "doc", "INVERTED", json_tokenizer_mode="flattened_sub_docs"
+        )
+
+
+def test_json_ranking_with_unindexed_fragment(tmp_path):
+    def row(row_id, doc):
+        return pa.table({"id": [row_id], "doc": pa.array([doc], type=pa.json_())})
+
+    dataset = lance.write_dataset(row(0, '{"a":[{"v":"red","pad":"x"}]}'), tmp_path)
+    dataset.create_scalar_index(
+        "doc",
+        "INVERTED",
+        json_tokenizer_mode="flattened_sub_docs",
+        base_tokenizer="raw",
+    )
+    dataset.insert(row(1, '{"a":[{"v":"red"}]}'))
+    query = MatchQuery("a[*].v,str,red", "doc")
+    result = dataset.to_table(columns=["id"], full_text_query=query, limit=1)
+    assert result["id"].to_pylist() == [1]
+
+
+def test_flattened_json_positional_or(tmp_path):
+    documents = [
+        '{"a":[7]}',
+        '{"a":[0],"b;c":"x;y"}',
+        '{"a":[7],"b;c":"x;y"}',
+        '{"a":[0,7]}',
+    ]
+    table = pa.table({"id": range(4), "doc": pa.array(documents, type=pa.json_())})
+    dataset = lance.write_dataset(table, tmp_path)
+    dataset.create_scalar_index(
+        "doc",
+        "INVERTED",
+        json_tokenizer_mode="flattened_sub_docs",
+        base_tokenizer="raw",
+    )
+    terms = r"a[0],number,7;b\;c,str,x\;y"
+    for operator, expected in [
+        (FullTextOperator.OR, [0, 1, 2]),
+        (FullTextOperator.AND, [2]),
+    ]:
+        query = MatchQuery(terms, "doc", operator=operator)
+        assert (
+            sorted(
+                dataset.to_table(columns=["id"], full_text_query=query)[
+                    "id"
+                ].to_pylist()
+            )
+            == expected
+        )
+
+
 def test_json_inverted_match_query(tmp_path):
     # Prepare dataset with JSON data
     json_data = [

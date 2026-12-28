@@ -32,7 +32,7 @@ use datafusion_physical_plan::joins::{HashJoinExec, PartitionMode};
 use datafusion_physical_plan::projection::ProjectionExec;
 use lance_arrow::SchemaExt as ArrowSchemaExt;
 use lance_core::ROW_ID;
-use lance_core::datatypes::OnMissing;
+use lance_core::datatypes::{LogicalType, OnMissing};
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::pbold::InvertedIndexDetails;
 use lance_index::scalar::FullTextSearchQuery;
@@ -1252,6 +1252,11 @@ impl Scanner {
                     return Ok(None);
                 };
 
+                // Compose flattened JSON leaves after each one maps its sub-documents to rows.
+                if index.index_feature_flags & IndexMetadata::FLAG_FLATTENED_JSON != 0 {
+                    return Ok(None);
+                }
+
                 let (unindexed_fragments, overlay_plan) = futures::future::try_join(
                     self.dataset.unindexed_fragments(&index.name),
                     self.fts_overlay_plan(&column, document_granularity, target_fragments),
@@ -2071,7 +2076,7 @@ impl Scanner {
         let document_granularity = query.document_granularity.ok_or_else(|| {
             Error::internal("FTS Match query granularity was not resolved".to_string())
         })?;
-        resolve_fts_field(self.dataset.schema(), &column, document_granularity)?;
+        let resolved = resolve_fts_field(self.dataset.schema(), &column, document_granularity)?;
         let output_schema = fts_schema(document_granularity);
 
         let index = self
@@ -2188,9 +2193,16 @@ impl Scanner {
                 };
                 let has_flat_path =
                     !self.fast_search && (!flat_fragments.is_empty() || !stale_rows.is_empty());
+                // Both arms must score JSON hits against the same document corpus.
                 let shared_scorer = (has_flat_path
-                    && (document_granularity.is_list_element() || is_fuzzy))
-                    .then(|| Arc::new(SharedFtsScorer::new()));
+                    && (document_granularity.is_list_element()
+                        || is_fuzzy
+                        || self
+                            .dataset
+                            .schema()
+                            .field_by_id(resolved.final_field_id)
+                            .is_some_and(|field| field.logical_type == LogicalType::from("json"))))
+                .then(|| Arc::new(SharedFtsScorer::new()));
                 let mut match_exec = match preset_segments {
                     Some(segments) => MatchQueryExec::new_with_segments_and_document_granularity(
                         self.dataset.clone(),
@@ -2561,6 +2573,11 @@ impl Scanner {
                 .await?
             {
                 Some(index) => {
+                    if index.index_feature_flags & IndexMetadata::FLAG_FLATTENED_JSON != 0 {
+                        return Err(Error::not_supported(format!(
+                            "combined_fields does not support flattened JSON column '{column}'"
+                        )));
+                    }
                     any_indexed = true;
                     self.dataset
                         .unindexed_fragments(&index.name)
